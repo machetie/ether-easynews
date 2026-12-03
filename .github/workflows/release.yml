@@ -1,0 +1,128 @@
+name: Build and release
+
+# Every pull request and every push to main checks and packs the plugin and
+# uploads the .etherpkg as a build artifact.
+#
+# A push to main also publishes a GitHub release, but only when the version in
+# manifest.json has no v<version> tag yet. So releasing is: bump "version" in
+# manifest.json and merge that to main. Pushes that keep the version publish
+# nothing.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Ether release whose `ether plugin` kit checks and packs this plugin.
+  # Override with the repository variable ETHER_REF.
+  ETHER_REF: ${{ vars.ETHER_REF || 'v0.3.29' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+      version: ${{ steps.pack.outputs.version }}
+      file: ${{ steps.pack.outputs.file }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plugin-src
+
+      - name: Fetch Ether
+        uses: actions/checkout@v4
+        with:
+          repository: braedonsaunders/ether
+          ref: ${{ env.ETHER_REF }}
+          path: ether-src
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ether-src/go.mod
+          cache-dependency-path: ether-src/go.sum
+
+      - name: Build the ether CLI
+        working-directory: ether-src
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/ether" ./cmd/ether
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Stage the plugin
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage"
+          tar -C plugin-src --exclude=.git --exclude=.github --exclude=node_modules --exclude=dist -cf - . \
+            | tar -xf - -C "$RUNNER_TEMP/stage"
+
+      - name: Conformance check
+        run: ether plugin check "$RUNNER_TEMP/stage"
+
+      - name: Pack
+        id: pack
+        run: |
+          field() { python3 -c 'import json, sys; print(json.load(open("plugin-src/manifest.json"))[sys.argv[1]])' "$1"; }
+          id=$(field id); name=$(field name); ver=$(field version)
+          file="$id-$ver.etherpkg"
+          mkdir -p "$RUNNER_TEMP/out"
+          ether plugin pack -o "$RUNNER_TEMP/out/$file" "$RUNNER_TEMP/stage"
+          ether plugin check "$RUNNER_TEMP/out/$file"
+          {
+            echo "name=$name"
+            echo "version=$ver"
+            echo "file=$file"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.file }}
+          path: ${{ runner.temp }}/out/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Is this version already released?
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            echo "$TAG already exists; nothing to release."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.tag.outputs.new == 'true'
+        with:
+          name: ${{ needs.build.outputs.file }}
+          path: out
+
+      - name: Publish the release
+        if: steps.tag.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+          TITLE: ${{ needs.build.outputs.name }} ${{ needs.build.outputs.version }}
+          FILE: out/${{ needs.build.outputs.file }}
+        run: |
+          gh release create "$TAG" "$FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --generate-notes
