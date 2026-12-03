@@ -1878,8 +1878,10 @@ function handleStream(req: Request) {
       extraParts.push(`S${String(parsed.season).padStart(2, "0")}`);
     }
     // Episode file names rarely carry the show's year, and Easynews and the
-    // token filter both require every query word. Keep the year out of
-    // season/episode queries; queryMeta.year still rejects a different year.
+    // token filter both require every query word, so the main episode query
+    // leaves the year out. A second query with the year runs alongside it
+    // (below): Easynews returns only the largest files, and for short or
+    // common titles the year is what narrows them to the right show.
     if (parsed.season === undefined && parsed.year && !parsed.title.includes(String(parsed.year))) {
       extraParts.push(String(parsed.year));
     }
@@ -1896,6 +1898,15 @@ function handleStream(req: Request) {
   const qOut = buildOutboundQuery(parsed.title, suffix, settings);
 
   const queriesToRun = [qOut];
+  if (
+    parsed.mediaType === "series" &&
+    parsed.season !== undefined &&
+    parsed.year &&
+    !parsed.title.includes(String(parsed.year))
+  ) {
+    const yearQ = buildOutboundQuery(parsed.title, `${suffix} ${parsed.year}`, settings);
+    if (yearQ && !queriesToRun.includes(yearQ)) queriesToRun.push(yearQ);
+  }
   if (settings.extraTerms) {
     for (const term of settings.extraTerms.split(",").map((s) => s.trim()).filter(Boolean)) {
       const extraQ = `${qOut} ${term}`;
