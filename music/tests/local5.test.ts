@@ -331,3 +331,19 @@ test("files unknown id answers 410 gone", () => {
   assert.equal(res.status, 410);
   assert.equal(res.body.error.code, "gone");
 });
+
+test("open known id: a file missing from a partial record is found by one refresh", () => {
+  const { id } = forgotten();
+  fake.setRoute(() => album("old", "sid-old"));
+  clock = T0 + 2 * 60 * 1000;
+  // Store it again, then cut the record down to its first file, as a partial answer would leave it.
+  search("Alpha Beta");
+  const rec = JSON.parse(fake.kv.get("r:" + id) as string);
+  const wanted = rec.files[1].path;
+  rec.files = rec.files.slice(0, 1);
+  fake.kv.set("r:" + id, JSON.stringify(rec));
+  fake.setRoute(() => album("new", "sid-new"));
+  const res = open(id, { file: wanted });
+  assert.equal(res.status, 200);
+  assert.ok(JSON.parse(fake.kv.get("r:" + id) as string).files.some((f: any) => f.path === wanted));
+});

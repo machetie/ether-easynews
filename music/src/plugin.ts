@@ -1288,7 +1288,14 @@ function handleOpen(req: Request) {
     // A file name that matches nothing is never answered from fileIndex: after eviction and re-creation an
     // old listing's index can point at another track.
     pick = rec.files.findIndex((f) => f.path === fileParam);
-    if (pick < 0) return notFound("No such file in this release.");
+    if (pick < 0) {
+      // A record rebuilt or merged from a partial answer can lack the file: one refresh for it, else gone.
+      const pw = readPassword();
+      const fresh = readSettings().username && pw ? refreshRelease(id, rec, pw, "", fileParam) : null;
+      pick = fresh ? fresh.files.findIndex((f) => f.path === fileParam) : -1;
+      if (pick < 0) return gone();
+      rec = fresh as StoredRelease;
+    }
   }
   if (pick < 0 && indexParam !== "") {
     const i = Number(indexParam);

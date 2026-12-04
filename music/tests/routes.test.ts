@@ -62,7 +62,7 @@ test("open: file matches the exact path", () => {
   const res = open("emabc", { file: "Artist - Album/Track 3.flac" });
   assert.equal(res.status, 200);
   assert.match(res.body.url, /hash3\.flac/);
-  assert.equal(open("emabc", { file: "Artist - Album/Nope.flac" }).status, 404);
+  assert.equal(open("emabc", { file: "Artist - Album/Nope.flac" }).status, 410);
 });
 
 test("open: file wins over a disagreeing fileIndex", () => {

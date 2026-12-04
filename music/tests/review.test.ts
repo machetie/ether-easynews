@@ -178,9 +178,9 @@ test("open: a stored target without sid or sig answers 410 gone", () => {
   assert.equal(res.body.error.code, "gone");
 });
 
-test("open: a file that matches nothing answers 404 even when fileIndex is valid", () => {
+test("open: a file that matches nothing answers 410 (after one refresh) even when fileIndex is valid", () => {
   fake.kv.set("r:emx", JSON.stringify({ name: "A - B", at: 1, targetsAt: Date.now(), files: [rf(1), rf(2)].map((f) => ({ ...f, at: Date.now() })) }));
-  assert.equal(open("emx", { file: "A - B/Other.flac", fileIndex: "1" }).status, 404);
+  assert.equal(open("emx", { file: "A - B/Other.flac", fileIndex: "1" }).status, 410);
   assert.equal(open("emx", { file: "A - B/T2.flac", fileIndex: "0" }).status, 200);
 });
 
