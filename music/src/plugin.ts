@@ -1181,7 +1181,9 @@ function logRefresh(fields: Record<string, unknown>, kind = "refresh"): void {
 // and stored record, or null on any failure. Reads and writes no search cache.
 // With rec === null (record forgotten) the release is rebuilt from `hintName` (the first path segment Ether sent)
 // and stored through the normal index path ("rebuild" in the log).
-function refreshRelease(id: string, rec: StoredRelease | null, password: string, hintName = ""): StoredRelease | null {
+// `filePath` is the file the caller needs: its title joins the release query in one of the four requests, because a
+// big set's files spread over many result pages and the wanted track may not be among the first 400 rows.
+function refreshRelease(id: string, rec: StoredRelease | null, password: string, hintName = "", filePath = ""): StoredRelease | null {
   const t0 = Date.now();
   const kind = rec ? "refresh" : "rebuild";
   const query = rec?.q || cleanReleaseQuery(rec ? rec.name : hintName);
@@ -1203,7 +1205,13 @@ function refreshRelease(id: string, rec: StoredRelease | null, password: string,
     const headers = easynewsHeaders(settings.username, password);
     const searchOpts = { advancedSearch: false, sortOrder: "relevance" };
     const reqs = [];
-    for (let p = 1; p <= SEARCH_MAX_PAGES; p++) {
+    const base = filePath.slice(filePath.lastIndexOf("/") + 1).replace(/\.[a-z0-9]{2,5}$/i, "");
+    const title = base ? cleanReleaseQuery(base) : "";
+    const trackQuery = title && !/^\d+$/.test(title) ? `${query} ${title}` : "";
+    if (trackQuery && trackQuery !== query) {
+      reqs.push({ method: "GET", url: buildSearchUrl(trackQuery, searchOpts, SEARCH_PAGE_SIZE, "AUDIO", 1), headers, timeoutMs });
+    }
+    for (let p = 1; reqs.length < SEARCH_MAX_PAGES; p++) {
       reqs.push({ method: "GET", url: buildSearchUrl(query, searchOpts, SEARCH_PAGE_SIZE, "AUDIO", p), headers, timeoutMs });
     }
     const batch = ether.http.fetchMany(reqs, { concurrency: 4 }) as Array<FetchManyEntry | undefined>;
@@ -1265,7 +1273,7 @@ function handleOpen(req: Request) {
     const hint = fileParam.split("/")[0].trim();
     const password0 = readPassword();
     if (!id || !hint || !readSettings().username || !password0) return gone();
-    rec = refreshRelease(id, null, password0, hint);
+    rec = refreshRelease(id, null, password0, hint, fileParam);
     if (!rec || !rec.files.some((f) => f.path === fileParam)) {
       if (rec) logRefresh({ id, outcome: "no_file" }, "rebuild");
       return gone();
@@ -1303,7 +1311,7 @@ function handleOpen(req: Request) {
     !!f.target.sid && !!f.target.sig && Date.now() - (f.at ?? r.targetsAt ?? 0) <= TARGET_MAX_AGE_MS;
   if (!usable(file, rec)) {
     // One refresh from Easynews before giving up; any failure keeps the 410 below.
-    const fresh = refreshRelease(id, rec, password);
+    const fresh = refreshRelease(id, rec, password, "", file.path);
     const again = fresh ? fresh.files.find((f) => f.path === file.path) : undefined;
     if (fresh && !again) logRefresh({ id, outcome: "no_file", query: fresh.q || rec.q });
     if (fresh && again && usable(again, fresh)) {

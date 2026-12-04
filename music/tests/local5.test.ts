@@ -216,7 +216,9 @@ test("open refresh: uses the stored q, else the cleaned name", () => {
     return album("new", "sid-new");
   });
   assert.equal(open(id, { fileIndex: "0" }).status, 200);
-  assert.ok(queries.length === 4 && queries.every((x) => x === "Alpha Beta"), JSON.stringify(queries));
+  // Three pages of the release query plus one page of release query + the wanted track's title.
+  assert.ok(queries.length === 4 && queries.filter((x) => x === "Alpha Beta").length === 3, JSON.stringify(queries));
+  assert.ok(queries.some((x) => x.startsWith("Alpha Beta ") && x.length > "Alpha Beta ".length), JSON.stringify(queries));
 
   // Without q the cleaned name is searched.
   fake.reset();
@@ -231,7 +233,8 @@ test("open refresh: uses the stored q, else the cleaned name", () => {
   fake.kv.set("r:" + id2, JSON.stringify(rec));
   queries.length = 0;
   open(id2, { fileIndex: "0" });
-  assert.ok(queries.length === 4 && queries.every((x) => x === I.cleanReleaseQuery(rec.name)), JSON.stringify(queries));
+  const cq = I.cleanReleaseQuery(rec.name);
+  assert.ok(queries.length === 4 && queries.filter((x) => x === cq).length === 3 && queries.every((x) => x.startsWith(cq)), JSON.stringify(queries));
   assert.ok(!queries[0].includes("["));
 });
 
