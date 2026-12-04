@@ -29,8 +29,14 @@ const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EasynewsEther/1.0"
 const AUDIO_EXTS = new Set([
   ".flac", ".alac", ".wav", ".aiff", ".aif", ".wv", ".ape", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wma",
 ]);
-// ether.kv holds at most this many stored releases (r:<id>); the oldest by `at` are dropped.
-const MAX_RELEASE_ENTRIES = 300;
+// ether.kv holds at most this many stored releases (r:<id>); the least recently used are dropped.
+// Ether's KV quota is 50 MB / 10,000 keys (internal/plugins/store.go KVQuotaBytes/KVQuotaKeys, each key charged
+// 256 bytes); records are ~2.3 KB, so ~5,000 records are ~13 MB, which leaves room for the search cache
+// (SEARCH_CACHE_ENTRIES 100) and the index keys. Retention has to outlast the Music plugin's 24 h album record
+// (~2,500-3,000 new releases a day measured).
+const MAX_RELEASE_ENTRIES = 5000;
+// Read by planRelease; tests lower it through _internals.setReleaseCapForTests.
+let releaseCap = MAX_RELEASE_ENTRIES;
 // Ether keeps at most 2000 files of a listing.
 const MAX_RELEASE_FILES = 2000;
 const SEARCH_ROUTE_CAP_MS = 10000;
@@ -605,7 +611,7 @@ function saveIndex(ix: OrderIndex): void {
 function planRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number, ix: OrderIndex): StoredRelease {
   const merged = mergeRelease(readRelease(id), incoming, at, targetsAt);
   try {
-    touchIndex(ix, "r:" + id, MAX_RELEASE_ENTRIES);
+    touchIndex(ix, "r:" + id, releaseCap);
   } catch {
     // Non-fatal.
   }
@@ -628,6 +634,29 @@ function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[]
   saveIndex(ix);
   putRelease(id, merged);
   return merged;
+}
+
+// Opening or listing a release counts as use: moves its index entry to the newest end so an album that is
+// still being played is not evicted for a search that wrote later. No write when it already sits in the
+// newest quarter. Never throws; nothing is evicted (the key is already counted).
+function touchRelease(id: string): void {
+  try {
+    const ix = loadIndex("r");
+    const key = "r:" + id;
+    const at = ix.keys.indexOf(key);
+    if (at >= 0 && at >= 0.75 * ix.keys.length) return;
+    if (at < 0) {
+      touchIndex(ix, key, releaseCap);
+    } else {
+      ix.keys.splice(at, 1);
+      ix.keys.push(key);
+      ix.next++;
+      ix.dirty = true;
+    }
+    saveIndex(ix);
+  } catch {
+    // Non-fatal.
+  }
 }
 
 // ── Grouping (design 7) ───────────────────────────────────────────────────────
@@ -1021,7 +1050,7 @@ function handleSearch(req: Request) {
     grouped = cached.releases;
     targetsAt = cached.at;
   } else {
-    const headers = { Authorization: authHeader(settings.username, password), "User-Agent": USER_AGENT, Accept: "application/json, */*;q=0.9" };
+    const headers = easynewsHeaders(settings.username, password);
     const searchOpts = { advancedSearch: false, sortOrder: "relevance" };
     let first: SearchPayload;
     try {
@@ -1102,15 +1131,60 @@ function handleFiles(req: Request) {
   const id = safeDecode(req.path.slice("/ether/files/".length)).trim();
   const rec = id ? readRelease(id) : null;
   if (!rec) return notFound("Release expired; search again.");
+  touchRelease(id);
   return { status: 200, body: { files: rec.files.map((f) => ({ path: f.path, size: f.size })) } };
 }
 
-// No network call here: Ether allows 3 s. `file` (exact path) wins over `fileIndex` when both
+// Authorization and Accept headers for an Easynews request.
+function easynewsHeaders(username: string, password: string): Record<string, string> {
+  return { Authorization: authHeader(username, password), "User-Agent": USER_AGENT, Accept: "application/json, */*;q=0.9" };
+}
+
+// Open has about 3 s. A refresh gets min(2300, time left - 400) and is skipped under 800 ms.
+const OPEN_REFRESH_CAP_MS = 2300;
+const OPEN_REFRESH_MARGIN_MS = 400;
+const OPEN_REFRESH_MIN_MS = 800;
+
+// One Easynews search (page 1, audio, relevance) for the stored release name, to renew the stale or
+// incomplete targets of record `id`. Returns the merged and stored record, or null on any failure.
+// Reads and writes no search cache.
+function refreshRelease(id: string, rec: StoredRelease, password: string): StoredRelease | null {
+  try {
+    let dl = 3000;
+    try {
+      dl = parseDurationMs(ether.runtime.limits()?.deadline, 3000);
+    } catch {
+      // Keep the default.
+    }
+    const timeoutMs = Math.min(OPEN_REFRESH_CAP_MS, dl - (Date.now() - callStartedAt) - OPEN_REFRESH_MARGIN_MS);
+    if (!(timeoutMs >= OPEN_REFRESH_MIN_MS)) return null;
+    const settings = readSettings();
+    const resp = ether.http.fetch({
+      method: "GET",
+      url: buildSearchUrl(rec.name, { advancedSearch: false, sortOrder: "relevance" }, SEARCH_PAGE_SIZE, "AUDIO", 1),
+      headers: easynewsHeaders(settings.username, password),
+      timeoutMs,
+    });
+    if (resp.status < 200 || resp.status >= 300) return null;
+    const rows = payloadRows(parseEasynewsJson(resp.body || ""));
+    const group = groupIntoReleases(rows, rec.name, settings.allowPassworded).find((g) => releaseId(g.key) === id);
+    if (!group) return null;
+    const now = Date.now();
+    const merged = mergeRelease(rec, group, now, now);
+    putRelease(id, merged);
+    return merged;
+  } catch {
+    return null;
+  }
+}
+
+// No network call here unless the target is stale (see refreshRelease): Ether allows 3 s. `file` (exact path) wins over `fileIndex` when both
 // arrive and disagree; with neither, a one-file release opens its only file.
 function handleOpen(req: Request) {
   const id = safeDecode(req.path.slice("/ether/open/".length)).trim();
-  const rec = id ? readRelease(id) : null;
+  let rec = id ? readRelease(id) : null;
   if (!rec) return notFound("Release expired; search again.");
+  touchRelease(id);
 
   const fileParam = q(req, "file");
   const indexParam = q(req, "fileIndex");
@@ -1137,9 +1211,19 @@ function handleOpen(req: Request) {
   const password = readPassword();
   if (!settings.username || !password) return noLogin();
 
-  const file = rec.files[pick];
-  const targetAt = file.at ?? rec.targetsAt ?? 0;
-  if (!file.target.sid || !file.target.sig || Date.now() - targetAt > TARGET_MAX_AGE_MS) {
+  let file = rec.files[pick];
+  const usable = (f: ReleaseFile, r: StoredRelease) =>
+    !!f.target.sid && !!f.target.sig && Date.now() - (f.at ?? r.targetsAt ?? 0) <= TARGET_MAX_AGE_MS;
+  if (!usable(file, rec)) {
+    // One refresh from Easynews before giving up; any failure keeps the 502 below.
+    const fresh = refreshRelease(id, rec, password);
+    const again = fresh ? fresh.files.find((f) => f.path === file.path) : undefined;
+    if (fresh && again && usable(again, fresh)) {
+      rec = fresh;
+      file = again;
+    }
+  }
+  if (!usable(file, rec)) {
     return {
       status: 502,
       body: { error: { code: "source_unavailable", message: "The stored download link is too old or incomplete; search again." } },
@@ -1173,6 +1257,9 @@ export function handle(req: Request) {
 export const _internals = {
   AUDIO_EXTS,
   MAX_RELEASE_ENTRIES,
+  setReleaseCapForTests: (n: number) => {
+    releaseCap = n;
+  },
   MAX_RELEASE_FILES,
   parseEasynewsJson,
   parseByteSize,
