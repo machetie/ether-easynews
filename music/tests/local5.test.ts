@@ -293,6 +293,18 @@ test("open unknown id: file param rebuilds the record, indexes it and serves the
   assert.match(lines[0].msg, /^rebuild ok/);
 });
 
+test("open unknown id: a rebuilt set keeps the release name Ether sent, so its old paths still open", () => {
+  const { id, path } = forgotten();
+  const rest = path.slice(path.indexOf("/") + 1);
+  const asked = "Alpha Beta (Deluxe Edition) [FLAC]/" + rest;
+  fake.setRoute(() => album("new", "sid-new"));
+  const res = open(id, { file: asked });
+  assert.equal(res.status, 200);
+  const rec = JSON.parse(fake.kv.get("r:" + id) as string);
+  assert.equal(rec.name, "Alpha Beta (Deluxe Edition) [FLAC]");
+  assert.ok(rec.files.some((f: any) => f.path === asked));
+});
+
 test("open unknown id: the set missing from the answer, no file param, or an unknown path answer 410", () => {
   const { id, path } = forgotten();
   fake.setRoute(() => answer([], "sid-x"));

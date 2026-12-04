@@ -1233,7 +1233,13 @@ function refreshRelease(id: string, rec: StoredRelease | null, password: string,
       merged = mergeRelease(rec, group, now, now, query);
       putRelease(id, merged);
     } else {
-      merged = storeRelease(id, group, now, now, query);
+      // The set's picked name depends on the query; the id proves it is the same set, so store it under the
+      // name Ether already holds, keeping the paths of its earlier listing valid.
+      const from = group.name + "/";
+      const named = hintName && hintName !== group.name
+        ? { name: hintName, files: group.files.map((f) => (f.path.startsWith(from) ? { ...f, path: hintName + "/" + f.path.slice(from.length) } : f)) }
+        : group;
+      merged = storeRelease(id, named, now, now, query);
     }
     outcome = "ok";
     return merged;
