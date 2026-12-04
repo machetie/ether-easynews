@@ -34,6 +34,12 @@
       "entry": "src/plugin.ts",
       "kind": "hosted"
     },
+    "schedule": [
+      {
+        "call": "/ether/linkprobe",
+        "every": "15m"
+      }
+    ],
     "settings": {
       "$ref": "settings.schema.json"
     },

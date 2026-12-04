@@ -1343,12 +1343,153 @@ function handleOpen(req: Request) {
   };
 }
 
+// ── Link-lifetime probe (test build): how long does a stored sid/sig download link keep working? ──
+// Scheduled every 15 min (manifest ether.schedule). Adopts a few fresh targets, copies them, and range-GETs
+// them each run until they fail twice in a row or reach 30 h. State lives in KV key "lp:state".
+const LP_KEY = "lp:state";
+const LP_ADOPT_WINDOW_MS = 2 * 60 * 60 * 1000;
+const LP_MAX_PROBES = 4;
+const LP_SCAN_RECORDS = 50;
+const LP_ADOPT_MAX_AGE_MS = 20 * 60 * 1000;
+const LP_MAX_AGE_MS = 30 * 60 * 60 * 1000;
+const LP_KEEP_STATUSES = 40;
+const LP_TIMEOUT_MS = 8000;
+
+type LinkProbe = {
+  id: string;
+  path: string;
+  target: OpenTarget;
+  born: number;
+  lastOkAge?: number;
+  firstFailAge?: number;
+  fails: number;
+  statuses: Array<[number, number | string]>;
+  done: boolean;
+};
+type LinkProbeState = { started: number; probes: LinkProbe[] };
+
+function logProbe(message: string): void {
+  try {
+    if (typeof ether.log === "function") ether.log("info", message);
+  } catch {
+    // Logging never affects the answer.
+  }
+}
+
+function readProbeState(): LinkProbeState | null {
+  try {
+    const raw = ether.kv.get(LP_KEY);
+    if (!raw) return null;
+    const d = JSON.parse(raw) as LinkProbeState;
+    if (d && typeof d.started === "number" && Array.isArray(d.probes)) return d;
+  } catch {
+    // Start over below.
+  }
+  return null;
+}
+
+function targetComplete(t: OpenTarget | undefined): boolean {
+  return !!t && !!t.sid && !!t.sig && !!t.hash;
+}
+
+// Newest releases first, read without touching the index (no counters, no reconcile).
+function adoptProbes(state: LinkProbeState, now: number): void {
+  let keys: string[] = [];
+  try {
+    const raw = ether.kv.get("ix:r");
+    const d = raw ? (JSON.parse(raw) as { keys?: unknown }) : null;
+    if (d && Array.isArray(d.keys)) keys = (d.keys as unknown[]).filter((k): k is string => typeof k === "string");
+  } catch {
+    return;
+  }
+  const seen = new Set(state.probes.map((p) => p.id));
+  let scanned = 0;
+  for (let i = keys.length - 1; i >= 0 && scanned < LP_SCAN_RECORDS && state.probes.length < LP_MAX_PROBES; i--) {
+    scanned++;
+    const id = keys[i].startsWith("r:") ? keys[i].slice(2) : keys[i];
+    if (seen.has(id)) continue;
+    const rec = readRelease(id);
+    if (!rec) continue;
+    for (const f of rec.files) {
+      const born = f.at ?? rec.targetsAt ?? 0;
+      if (!born || now - born > LP_ADOPT_MAX_AGE_MS || !targetComplete(f.target)) continue;
+      seen.add(id);
+      state.probes.push({ id, path: f.path, target: { ...f.target }, born, fails: 0, statuses: [], done: false });
+      break;
+    }
+  }
+}
+
+function probeHeader(headers: Record<string, string> | undefined, name: string): string {
+  if (!headers) return "";
+  for (const k of Object.keys(headers)) if (k.toLowerCase() === name) return String(headers[k] ?? "");
+  return "";
+}
+
+function handleLinkProbe() {
+  const now = Date.now();
+  let state: LinkProbeState = { started: now, probes: [] };
+  try {
+    const settings = readSettings();
+    const password = readPassword();
+    if (!settings.username || !password) return { status: 200, body: { status: "no_login" } };
+
+    state = readProbeState() ?? state;
+    if (now - state.started < LP_ADOPT_WINDOW_MS && state.probes.length < LP_MAX_PROBES) adoptProbes(state, now);
+
+    const active = state.probes.filter((p) => !p.done);
+    if (active.length > 0) {
+      const headers = { ...easynewsHeaders(settings.username, password), Range: "bytes=0-1023" };
+      const reqs = active.map((p) => ({ method: "GET", url: buildDownloadUrl(p.target), headers, timeoutMs: LP_TIMEOUT_MS }));
+      let batch: Array<(FetchManyEntry & { headers?: Record<string, string> }) | undefined> = [];
+      try {
+        batch = ether.http.fetchMany(reqs, { concurrency: 4 }) as typeof batch;
+      } catch {
+        batch = [];
+      }
+      active.forEach((p, i) => {
+        const entry = batch[i];
+        const resp = fanoutResponse(entry);
+        const status = resp ? resp.status : undefined;
+        const ctype = probeHeader(entry?.headers, "content-type").toLowerCase();
+        const ok = status === 206 || (status === 200 && !ctype.includes("text/html"));
+        const age = Math.max(0, Math.round((now - p.born) / 60000));
+        p.statuses.push([age, status ?? "err"]);
+        if (p.statuses.length > LP_KEEP_STATUSES) p.statuses.splice(0, p.statuses.length - LP_KEEP_STATUSES);
+        if (ok) {
+          p.lastOkAge = age;
+          p.fails = 0;
+        } else {
+          p.fails++;
+          if (p.firstFailAge === undefined) p.firstFailAge = age;
+        }
+        logProbe(`linkprobe ${p.id} age=${age}m status=${status ?? "err"} ${ok ? "ok" : "fail"}`);
+        const old = now - p.born > LP_MAX_AGE_MS;
+        if (p.fails >= 2 || old) {
+          p.done = true;
+          const tail = ok && old ? "alive>30h" : `firstFail=${p.firstFailAge ?? "none"}m`;
+          logProbe(`linkprobe done ${p.id} lastOk=${p.lastOkAge ?? "none"}m ${tail}`);
+        }
+      });
+    }
+    try {
+      ether.kv.put(LP_KEY, JSON.stringify(state));
+    } catch {
+      // Non-fatal: the next run starts from the previous state.
+    }
+  } catch {
+    // Never throws out of the route.
+  }
+  return { status: 200, body: { status: "ok", probes: state.probes.length, active: state.probes.filter((p) => !p.done).length } };
+}
+
 export function handle(req: Request) {
   callStartedAt = Date.now();
   if (req.path === "/ether/configure") return handleConfigure(req);
   if (req.path === "/ether/health") return handleHealth();
   if (req.path === "/ether/test") return handleTest();
   if (req.path === "/ether/search") return handleSearch(req);
+  if (req.path === "/ether/linkprobe") return handleLinkProbe();
   if (req.path.startsWith("/ether/files/")) return handleFiles(req);
   if (req.path.startsWith("/ether/open/")) return handleOpen(req);
   if (req.path.startsWith("/stream/")) return { status: 200, body: { streams: [] } };
