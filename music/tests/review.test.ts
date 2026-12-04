@@ -230,6 +230,26 @@ test("song search: a compilation whose name does not match offers only the match
   for (let i = 0; i < all.length; i++) if (all[i].key.includes("|f|")) assert.ok(i > iBest);
 });
 
+test("song search: a common word, a year or a number in a compilation name is not the artist", () => {
+  const cases: [string, string, string, string][] = [
+    ["The Police Roxanne", "The Best Of 80s Vol 2", "01 - The Police - Roxanne", "The Police - Roxanne"],
+    ["Best Of You Foo Fighters", "Top 2000 Best Songs", "0456 - Foo Fighters - Best Of You", "Foo Fighters - Best Of You"],
+    ["Queen 2011 Bohemian Rhapsody", "Top 2000 2011 MP3", "0001 - Queen - Bohemian Rhapsody 2011", "Queen - Bohemian Rhapsody 2011"],
+  ];
+  for (const [query, setName, fn, want] of cases) {
+    const rows = [
+      row("comp.par2", `[01/40] - "${setName}.part01.rar" yEnc (001/211) (${fn}.mp3 AutoUnRAR)`, fn),
+      row("comp.par2", `[02/40] - "${setName}.part02.rar" yEnc (001/211) (02 - Toto - Africa.mp3 AutoUnRAR)`, "02 - Toto - Africa"),
+      row("comp.par2", `[03/40] - "${setName}.part03.rar" yEnc (001/211) (03 - Muse - Starlight.mp3 AutoUnRAR)`, "03 - Muse - Starlight"),
+    ];
+    const all = I.groupIntoReleases(rowsFor(rows), query);
+    assert.ok(!all.some((g: any) => g.key === "comp.par2"), `${query}: the whole compilation is not offered`);
+    assert.equal(all.length, 1, query);
+    assert.equal(all[0].name, want);
+    assert.equal(all[0].files.length, 1);
+  }
+});
+
 test("song search: a compilation whose files do not hold 60 % of the query words is dropped", () => {
   const rows = [row("c.par2", 'Top 2000 2011 MP3 yEnc (1/9) (0204 - Radiohead - Creep.mp3)', "0204 - Radiohead - Creep"), row("c.par2", 'Top 2000 2011 MP3 yEnc (1/9) (0205 - Radiohead - Airbag.mp3)', "0205 - Radiohead - Airbag")];
   assert.deepEqual(I.groupIntoReleases(rowsFor(rows), SONG_Q), []);

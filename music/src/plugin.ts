@@ -636,6 +636,14 @@ const MIN_AUDIO_BYTES = 40000;
 const ALBUM_IMAGE_BYTES = 150 * 1024 * 1024;
 
 // Lower case, diacritics off, punctuation and "_" to spaces; one-letter words are ignored.
+// Words that say nothing about whose release a set is (see the song rule in groupIntoReleases).
+const NAME_COMMON_WORDS = new Set([
+  "the", "an", "of", "and", "in", "on", "for", "to", "my", "your", "you", "me", "it", "is",
+  "best", "top", "hits", "hit", "greatest", "collection", "various", "artists", "va", "vol", "volume",
+  "disc", "cd", "mp3", "flac", "album", "albums", "songs", "song", "music", "new", "week", "pack",
+  "love", "live", "remix", "edition", "deluxe", "original", "soundtrack", "ost", "de", "la", "le", "el",
+]);
+
 function foldWords(text: string): string[] {
   const folded = text.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ");
   return folded.split(" ").filter((w) => w && (w.length > 1 || !/^[a-z0-9]$/.test(w)));
@@ -808,7 +816,9 @@ function groupIntoReleases(rows: MusicRow[], query: string, allowPassworded = fa
 
     // Name holds under 60 % of the query words. Name plus file names must still hold enough of them.
     if (nameShare < 0.6) {
-      const nameHas = foldWords(name).some((w) => qwords.includes(w));
+      // A common word, a year or a number in a compilation's name ("The Best Of 80s Vol 2", "Top 2000 2011 MP3")
+      // is not the artist: only a distinctive query word counts.
+      const nameHas = foldWords(name).some((w) => qwords.includes(w) && !NAME_COMMON_WORDS.has(w) && !/^\d+$/.test(w));
       if (nameHas) {
         // The artist's album ("Radiohead - OK Computer" for "Radiohead Karma Police"): offer the whole set under
         // its own name and id; Music finds the track by title inside the album. Handled below as tier 1.
