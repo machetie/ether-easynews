@@ -26,7 +26,7 @@ const target = (n: number, sig = "s") => ({
   sig: `${sig}${n}`,
 });
 const file = (n: number, sig?: string) => ({ path: `Artist - Album/Track ${n}.flac`, size: 1000 + n, target: target(n, sig) });
-const put = (id: string, files: any[], at = 1) => fake.kv.set("r:" + id, JSON.stringify({ name: "Artist - Album", files, at }));
+const put = (id: string, files: any[], at = 1, targetsAt = Date.now()) => fake.kv.set("r:" + id, JSON.stringify({ name: "Artist - Album", files, at, targetsAt }));
 const get = (path: string) => plugin.handle({ method: "GET", path });
 const open = (id: string, query?: Record<string, string>) => plugin.handle({ method: "GET", path: `/ether/open/${id}`, query });
 
@@ -83,7 +83,7 @@ test("open: a one-file release opens with neither parameter, a longer one answer
 
 test("open: no login answers 401", () => {
   const nologin = installFakeEther({ route: () => undefined, settings: { username: "" } });
-  nologin.kv.set("r:emone", JSON.stringify({ name: "A", files: [file(1)], at: 1 }));
+  nologin.kv.set("r:emone", JSON.stringify({ name: "A", files: [file(1)], at: 1, targetsAt: Date.now() }));
   assert.equal(open("emone", { fileIndex: "0" }).status, 401);
 });
 

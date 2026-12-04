@@ -34,6 +34,9 @@ const MAX_RELEASE_ENTRIES = 300;
 // Ether keeps at most 2000 files of a listing.
 const MAX_RELEASE_FILES = 2000;
 const SEARCH_ROUTE_CAP_MS = 10000;
+// Stored sid/sig targets older than this are not served: Open answers 502 source_unavailable so Ether moves
+// to another source. Easynews's real sid/sig lifetime is not known; this is a guess, not a measured limit.
+const TARGET_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 
 // ── Copied helpers (src/plugin.ts L219-L252 base64, fnv, q; L254 safeDecode) ──
 const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -431,8 +434,10 @@ function normalizeSettings(raw: Record<string, unknown>): MusicSettings {
 
 // ── Release records in KV ─────────────────────────────────────────────────────
 
-type ReleaseFile = { path: string; size: number; target: OpenTarget };
-type StoredRelease = { name: string; files: ReleaseFile[]; at: number };
+// `at` is when the target (sid/sig) came from a real Easynews answer.
+type ReleaseFile = { path: string; size: number; target: OpenTarget; at?: number };
+// `at` is when the record was last written; `targetsAt` when its targets were last refreshed by a real answer.
+type StoredRelease = { name: string; files: ReleaseFile[]; at: number; targetsAt?: number };
 // What groupIntoReleases returns: one Easynews set, files in play order.
 // `key` is the Easynews set id (or the poster + subject stem fallback); the release id comes from it.
 type GroupedRelease = { key: string; name: string; poster: string; files: ReleaseFile[] };
@@ -453,7 +458,9 @@ function releaseId(key: string): string {
 // Merge a later sighting of a release into the stored one. Files already stored keep their
 // position (Ether may hold the earlier listing and fileIndex counts positions) and get a fresh
 // target and size; files not seen before are appended. Matching is by exact path.
-function mergeRelease(existing: StoredRelease | null, incoming: { name: string; files: ReleaseFile[] }, at: number): StoredRelease {
+// `targetsAt` is when the incoming targets came from a real Easynews answer (a search-cache hit passes the
+// cache entry's time, not now): a stored file only takes the incoming target when that is not older than its own.
+function mergeRelease(existing: StoredRelease | null, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at): StoredRelease {
   const files: ReleaseFile[] = existing ? existing.files.map((f) => ({ ...f })) : [];
   const pos = new Map<string, number>();
   files.forEach((f, i) => pos.set(f.path, i));
@@ -461,17 +468,23 @@ function mergeRelease(existing: StoredRelease | null, incoming: { name: string; 
   // so the same file is not stored twice under two names.
   const inPrefix = incoming.name + "/";
   const keepPrefix = existing ? existing.name + "/" : "";
+  let touched = false;
   for (const raw of incoming.files) {
     const f = existing && raw.path.startsWith(inPrefix) ? { ...raw, path: keepPrefix + raw.path.slice(inPrefix.length) } : raw;
     const i = pos.get(f.path);
     if (i !== undefined) {
-      files[i] = { path: f.path, size: f.size, target: f.target };
+      if (targetsAt >= (files[i].at ?? existing?.targetsAt ?? 0)) {
+        files[i] = { path: f.path, size: f.size, target: f.target, at: targetsAt };
+        touched = true;
+      }
     } else if (files.length < MAX_RELEASE_FILES) {
       pos.set(f.path, files.length);
-      files.push({ path: f.path, size: f.size, target: f.target });
+      files.push({ path: f.path, size: f.size, target: f.target, at: targetsAt });
+      touched = true;
     }
   }
-  return { name: existing?.name || incoming.name, files, at };
+  const prev = existing?.targetsAt ?? 0;
+  return { name: existing?.name || incoming.name, files, at, targetsAt: touched ? Math.max(prev, targetsAt) : prev };
 }
 
 function readRelease(id: string): StoredRelease | null {
@@ -486,11 +499,32 @@ function readRelease(id: string): StoredRelease | null {
   }
 }
 
-// Keeps at most `cap` records under `prefix` (counting the one about to be written under `keep`),
-// dropping the oldest by `at`.
-function dropOldest(prefix: string, cap: number, keep: string): void {
-  const keys = ether.kv.list(prefix);
-  if (!Array.isArray(keys) || keys.length < cap || keys.includes(keep)) return;
+// One small order index per record prefix ("ix:r", "ix:ms"): the keys oldest first, so eviction needs no
+// listing and no record reads. Order is a counter kept in the index, so it is strictly increasing even when
+// many records are written in one millisecond. If the index is missing or unreadable it is rebuilt once from
+// kv.list (ordering by each record's `at`, then key).
+type OrderIndex = { name: string; next: number; keys: string[]; dirty: boolean };
+
+function loadIndex(name: string): OrderIndex {
+  const prefix = name + ":";
+  try {
+    const raw = ether.kv.get("ix:" + name);
+    if (raw) {
+      const d = JSON.parse(raw) as { next?: number; keys?: unknown };
+      if (d && typeof d.next === "number" && Array.isArray(d.keys) && d.keys.every((k) => typeof k === "string")) {
+        return { name, next: d.next, keys: d.keys as string[], dirty: false };
+      }
+    }
+  } catch {
+    // Rebuild below.
+  }
+  let keys: string[] = [];
+  try {
+    const listed = ether.kv.list(prefix);
+    keys = Array.isArray(listed) ? listed.filter((k) => typeof k === "string" && k.startsWith(prefix)) : [];
+  } catch {
+    keys = [];
+  }
   const aged = keys.map((k) => {
     let t = 0;
     try {
@@ -501,21 +535,46 @@ function dropOldest(prefix: string, cap: number, keep: string): void {
     return { k, t };
   });
   aged.sort((x, y) => x.t - y.t || (x.k < y.k ? -1 : 1));
-  for (const old of aged.slice(0, keys.length - cap + 1)) {
+  return { name, next: aged.length + 1, keys: aged.map((x) => x.k), dirty: true };
+}
+
+// Marks `key` as the newest record and deletes the oldest ones beyond `cap`.
+function touchIndex(ix: OrderIndex, key: string, cap: number): void {
+  const at = ix.keys.indexOf(key);
+  if (at >= 0) ix.keys.splice(at, 1);
+  ix.keys.push(key);
+  ix.next++;
+  ix.dirty = true;
+  while (ix.keys.length > cap) {
+    const old = ix.keys.shift() as string;
     try {
-      ether.kv.delete(old.k);
+      ether.kv.delete(old);
     } catch {
       // Ignore.
     }
   }
 }
 
-// Writes the merged record and keeps at most MAX_RELEASE_ENTRIES records, dropping the oldest by `at`.
-function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number): StoredRelease {
-  const merged = mergeRelease(readRelease(id), incoming, at);
+function saveIndex(ix: OrderIndex): void {
+  if (!ix.dirty) return;
   try {
-    dropOldest("r:", MAX_RELEASE_ENTRIES, "r:" + id);
+    ether.kv.put("ix:" + ix.name, JSON.stringify({ next: ix.next, keys: ix.keys }));
+    ix.dirty = false;
+  } catch {
+    // Non-fatal: the next load rebuilds it.
+  }
+}
+
+// Writes the merged record and keeps at most MAX_RELEASE_ENTRIES records, dropping the oldest written.
+// Pass `ix` to share one loaded index over several writes (the caller saves it); without it the index is
+// loaded and saved here (one read, one write and the deletes).
+function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at, ix?: OrderIndex): StoredRelease {
+  const merged = mergeRelease(readRelease(id), incoming, at, targetsAt);
+  try {
+    const own = ix ?? loadIndex("r");
+    touchIndex(own, "r:" + id, MAX_RELEASE_ENTRIES);
     ether.kv.put("r:" + id, JSON.stringify(merged));
+    if (!ix) saveIndex(own);
   } catch {
     // Non-fatal.
   }
@@ -582,9 +641,26 @@ function wordShare(text: string, qwords: string[]): number {
   return n / qwords.length;
 }
 
+// A name is usable when it holds at least two letters or digits after cleaning (part counters are cleaned off,
+// so a subject of only counters leaves nothing).
+function isUsableName(name: string): boolean {
+  return (name.match(/[\p{L}\p{N}]/gu) || []).length >= 2;
+}
+
+// A file name as a release name: folder, extension and leading track numbering ("0204 - ", "03. ", "1-03 ")
+// removed. A leading number that is one of the query words (a year, "1979") is kept.
+function fileStem(fn: string, qwords: string[] = []): string {
+  let s = fn.replace(/^.*[\/\\]/, "").replace(/\.(flac|alac|wav|aiff?|wv|ape|mp3|m4a|aac|opus|og[ga]|wma)$/i, "");
+  const m = /^\s*(\d{1,4})(?:-\d{1,3})?(?![\p{L}\p{N}])[\s.\-\u2013_)\]]*/u.exec(s);
+  if (m && !qwords.includes(m[1])) s = s.slice(m[0].length);
+  s = cleanName(s).replace(/^[\s.\-\u2013\u2014_:]+/, "").trim();
+  return s || cleanName(fn);
+}
+
 // Release name: the form the plan prefers first ((a) for AutoUnRAR sets, else (b)); another candidate
 // from the same set (the other form, the common file name prefix) wins only with a strictly larger
-// share of the query words.
+// share of the query words. A subject that gives nothing usable (it starts with the quote, or holds only
+// counters) falls back to the common file name prefix, then to the first file name. "" = no usable name.
 function pickReleaseName(rows: MusicRow[], qwords: string[]): string {
   const prim: string[] = [];
   const alt: string[] = [];
@@ -592,11 +668,11 @@ function pickReleaseName(rows: MusicRow[], qwords: string[]): string {
     const a = archiveName(r.subject);
     const b = subjectHead(r.subject);
     const [p, o] = isAutoUnrar(r.subject) ? [a || b, b] : [b || a, a];
-    if (p && !prim.includes(p) && prim.length < 8) prim.push(p);
-    if (o && !alt.includes(o) && alt.length < 8) alt.push(o);
+    if (p && isUsableName(p) && !prim.includes(p) && prim.length < 8) prim.push(p);
+    if (o && isUsableName(o) && !alt.includes(o) && alt.length < 8) alt.push(o);
   }
   const fp = commonFilePrefix(rows.map((r) => r.fn));
-  const cands = [...prim, ...alt, ...(fp ? [fp] : [])];
+  const cands = [...prim, ...alt, ...(fp && isUsableName(fp) ? [fp] : [])];
   let best = "";
   let bestShare = -1;
   for (const c of cands) {
@@ -606,7 +682,11 @@ function pickReleaseName(rows: MusicRow[], qwords: string[]): string {
       bestShare = sh;
     }
   }
-  return (best || "Easynews audio").slice(0, 150);
+  if (!best && rows.length > 0) {
+    const first = fileStem(rows[0].fn, qwords);
+    if (isUsableName(first)) best = first;
+  }
+  return best.slice(0, 150);
 }
 
 // Disc then track from a file name: "01 - x", "01-x", "1-03 x", "0204 - x", "CD2/03 x".
@@ -636,6 +716,8 @@ function isAudioRow(r: MusicRow, allowPassworded: boolean): boolean {
   if (r.virus) return false;
   if (r.passwd && !allowPassworded) return false;
   if (r.size < MIN_AUDIO_BYTES) return false;
+  // A row or answer without sid or sig cannot be downloaded: not stored as a playable file.
+  if (!r.target.sid || !r.target.sig) return false;
   return !r.fn.trimStart().startsWith("._");
 }
 
@@ -653,7 +735,9 @@ function groupIntoReleases(rows: MusicRow[], query: string, allowPassworded = fa
     else sets.set(k, [r]);
   }
 
-  const ranked: Array<GroupedRelease & { share: number; total: number }> = [];
+  // tier 0: the set's name matched; 1: a set kept because its name and file names together hold enough query
+  // words; 2: a single file of a set whose name did not match (after every other release).
+  const ranked: Array<GroupedRelease & { share: number; total: number; tier: number }> = [];
   for (const [key, all] of sets) {
     const seen = new Set<string>();
     const uniq: MusicRow[] = [];
@@ -670,6 +754,29 @@ function groupIntoReleases(rows: MusicRow[], query: string, allowPassworded = fa
       .map((x) => x.r);
 
     const name = pickReleaseName(ordered, qwords);
+    if (!name) continue;
+    const nameShare = wordShare(name, qwords);
+
+    // Song search on a compilation: the name does not match but file names do. Offer the matching files
+    // alone, one small release each, never the whole set.
+    if (nameShare < 0.6) {
+      const doneHash = new Set<string>();
+      let any = false;
+      for (const r of ordered) {
+        const stem = fileStem(r.fn, qwords);
+        if (!stem || !isUsableName(stem) || doneHash.has(r.hash)) continue;
+        const have = new Set(foldWords(stem));
+        let n = 0;
+        for (const w of qwords) if (have.has(w)) n++;
+        if (n < 2 || n / qwords.length < 0.6) continue;
+        doneHash.add(r.hash);
+        any = true;
+        const files: ReleaseFile[] = [{ path: `${stem.slice(0, 150)}/${r.fn}${r.ext}`, size: r.size, target: r.target }];
+        ranked.push({ key: `${key}|f|${r.hash}`, name: stem.slice(0, 150), poster: r.poster, files, share: n / qwords.length, total: r.size, tier: 2 });
+      }
+      if (any) continue;
+    }
+
     const have = new Set([...foldWords(name), ...ordered.flatMap((r) => foldWords(r.fn))]);
     let found = 0;
     for (const w of qwords) if (have.has(w)) found++;
@@ -681,11 +788,12 @@ function groupIntoReleases(rows: MusicRow[], query: string, allowPassworded = fa
       name,
       poster: ordered[0].poster,
       files,
-      share: wordShare(name, qwords),
+      share: nameShare,
       total: files.reduce((sum, f) => sum + f.size, 0),
+      tier: nameShare >= 0.6 ? 0 : 1,
     });
   }
-  ranked.sort((a, b) => b.share - a.share || b.files.length - a.files.length || b.total - a.total || (a.key < b.key ? -1 : 1));
+  ranked.sort((a, b) => a.tier - b.tier || b.share - a.share || b.files.length - a.files.length || b.total - a.total || (a.key < b.key ? -1 : 1));
   return ranked.map(({ key, name, poster, files }) => ({ key, name, poster, files }));
 }
 
@@ -715,28 +823,31 @@ function fanoutResponse(entry: FetchManyEntry | undefined): { status: number; bo
   return null;
 }
 
-function searchCacheKey(query: string, allowPassworded: boolean): string {
-  const base = foldWords(query).join(" ") + "|" + (allowPassworded ? "p" : "");
+function searchCacheKey(query: string, allowPassworded: boolean, username = ""): string {
+  const base = foldWords(query).join(" ") + "|" + (allowPassworded ? "p" : "") + "|" + username.trim().toLowerCase();
   return "ms:" + fnv1aHex(base) + fnv1aHex("s|" + base);
 }
 
-function readSearchCache(key: string): GroupedRelease[] | null {
+// The cached answer with the time of the real Easynews answer it came from.
+function readSearchCache(key: string): { at: number; releases: GroupedRelease[] } | null {
   try {
     const raw = ether.kv.get(key);
     if (!raw) return null;
     const rec = JSON.parse(raw) as { at?: number; releases?: GroupedRelease[] };
     if (!rec || !Array.isArray(rec.releases) || typeof rec.at !== "number") return null;
     if (Date.now() - rec.at > SEARCH_CACHE_TTL_MS) return null;
-    return rec.releases;
+    return { at: rec.at, releases: rec.releases };
   } catch {
     return null;
   }
 }
 
-function writeSearchCache(key: string, releases: GroupedRelease[]): void {
+function writeSearchCache(key: string, releases: GroupedRelease[], at: number): void {
   try {
-    dropOldest("ms:", SEARCH_CACHE_ENTRIES, key);
-    ether.kv.put(key, JSON.stringify({ at: Date.now(), releases: releases.slice(0, MAX_CACHED_RELEASES) }));
+    const ix = loadIndex("ms");
+    touchIndex(ix, key, SEARCH_CACHE_ENTRIES);
+    ether.kv.put(key, JSON.stringify({ at, releases: releases.slice(0, MAX_CACHED_RELEASES) }));
+    saveIndex(ix);
   } catch {
     // Non-fatal.
   }
@@ -838,9 +949,15 @@ function handleSearch(req: Request) {
   const password = readPassword();
   if (!settings.username || !password) return noLogin();
 
-  const cacheKey = searchCacheKey(query, settings.allowPassworded);
-  let grouped = readSearchCache(cacheKey);
-  if (!grouped) {
+  const cacheKey = searchCacheKey(query, settings.allowPassworded, settings.username);
+  const cached = readSearchCache(cacheKey);
+  let grouped: GroupedRelease[];
+  // When the targets of `grouped` came from a real Easynews answer (a cache hit keeps the cache entry's time).
+  let targetsAt: number;
+  if (cached) {
+    grouped = cached.releases;
+    targetsAt = cached.at;
+  } else {
     const headers = { Authorization: authHeader(settings.username, password), "User-Agent": USER_AGENT, Accept: "application/json, */*;q=0.9" };
     const searchOpts = { advancedSearch: false, sortOrder: "relevance" };
     let first: SearchPayload;
@@ -893,20 +1010,25 @@ function handleSearch(req: Request) {
       }
     }
     grouped = groupIntoReleases(rows, query, settings.allowPassworded);
-    writeSearchCache(cacheKey, grouped);
+    targetsAt = Date.now();
+    writeSearchCache(cacheKey, grouped, targetsAt);
   }
 
   const now = Date.now();
+  // One index read and one write for the whole answer.
+  const ix = loadIndex("r");
   const streams = grouped.slice(0, settings.maxReleases).map((g) => {
     const id = releaseId(g.key);
-    const rec = storeRelease(id, g, now);
-    const size = g.files.reduce((sum, f) => sum + f.size, 0);
+    const rec = storeRelease(id, g, now, targetsAt, ix);
+    // What /ether/files will list: the merged record, not only this search's rows.
+    const size = rec.files.reduce((sum, f) => sum + f.size, 0);
     return {
       name: "Easynews",
       title: rec.name,
       ether: { lazy: true, id, releaseName: rec.name, ...(size > 0 ? { size } : {}) },
     };
   });
+  saveIndex(ix);
   return { status: 200, body: { streams } };
 }
 
@@ -927,14 +1049,18 @@ function handleOpen(req: Request) {
   const fileParam = q(req, "file");
   const indexParam = q(req, "fileIndex");
   let pick = -1;
-  if (fileParam) pick = rec.files.findIndex((f) => f.path === fileParam);
+  if (fileParam) {
+    // A file name that matches nothing is never answered from fileIndex: after eviction and re-creation an
+    // old listing's index can point at another track.
+    pick = rec.files.findIndex((f) => f.path === fileParam);
+    if (pick < 0) return notFound("No such file in this release.");
+  }
   if (pick < 0 && indexParam !== "") {
     const i = Number(indexParam);
     if (!Number.isInteger(i) || i < 0 || i >= rec.files.length) return notFound("No such file in this release.");
     pick = i;
   }
   if (pick < 0) {
-    if (fileParam) return notFound("No such file in this release.");
     if (rec.files.length !== 1) {
       return { status: 400, body: { error: { code: "bad_request", message: "Choose a file with file or fileIndex." } } };
     }
@@ -945,10 +1071,19 @@ function handleOpen(req: Request) {
   const password = readPassword();
   if (!settings.username || !password) return noLogin();
 
+  const file = rec.files[pick];
+  const targetAt = file.at ?? rec.targetsAt ?? 0;
+  if (!file.target.sid || !file.target.sig || Date.now() - targetAt > TARGET_MAX_AGE_MS) {
+    return {
+      status: 502,
+      body: { error: { code: "source_unavailable", message: "The stored download link is too old or incomplete; search again." } },
+    };
+  }
+
   return {
     status: 200,
     body: {
-      url: buildDownloadUrl(rec.files[pick].target),
+      url: buildDownloadUrl(file.target),
       headers: { Authorization: authHeader(settings.username, password) },
     },
   };
@@ -988,7 +1123,11 @@ export const _internals = {
   discTrack,
   pickReleaseName,
   searchCacheKey,
-  dropOldest,
+  loadIndex,
+  touchIndex,
+  saveIndex,
+  fileStem,
+  TARGET_MAX_AGE_MS,
   wantsMusic,
   fnv1aHex,
   base64EncodeUtf8,

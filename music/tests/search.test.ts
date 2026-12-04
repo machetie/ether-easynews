@@ -75,15 +75,20 @@ test("group: the same album from another poster is its own release, name from th
 
 test("group: a search for 'Nova Quartet Silver Lanes' ranks the album sets above the compilation", () => {
   const all = group(ALBUM, "Nova Quartet Silver Lanes");
-  assert.deepEqual(all.map((g: any) => g.key), ["a1a1a1a1.par2", "b2b2b2b2.par2", "c3c3c3c3.par2"]);
-  assert.match(all[2].name, /Top Hits 2011/);
+  // The compilation's name does not match: only its file "Nova Quartet - Silver Lanes" is offered, last.
+  assert.deepEqual(all.slice(0, 2).map((g: any) => g.key), ["a1a1a1a1.par2", "b2b2b2b2.par2"]);
+  assert.equal(all.length, 3);
+  assert.ok(all[2].key.startsWith("c3c3c3c3.par2|f|"));
+  assert.equal(all[2].name, "Nova Quartet - Silver Lanes");
+  assert.equal(all[2].files.length, 1);
 });
 
 test("group: a song query returns the album set that holds the song, ahead of the compilation", () => {
   const all = group(ALBUM, "Nova Quartet Glass Harbor");
   assert.equal(all[0].key, "a1a1a1a1.par2");
   assert.ok(all[0].files.some((f: any) => f.path.endsWith("/04 - Glass Harbor.flac")));
-  assert.ok(all.some((g: any) => g.key === "c3c3c3c3.par2"));
+  assert.ok(all.some((g: any) => g.key.startsWith("c3c3c3c3.par2|f|")));
+  assert.ok(!all.some((g: any) => g.key === "c3c3c3c3.par2"), "the whole compilation is not offered");
 });
 
 test("group: a set that holds too few query words is dropped", () => {
@@ -174,7 +179,8 @@ test("search: a failed extra page keeps the rest", () => {
 test("search: answers up to maxReleases lazy streams with name, size and stable ids", () => {
   fake.setRoute(albumRoute);
   const res = search("Nova Quartet Silver Lanes");
-  assert.deepEqual(res.body.streams.map((s: any) => s.ether.id), ["a1a1a1a1.par2", "b2b2b2b2.par2", "c3c3c3c3.par2"].map((k) => I.releaseId(k)));
+  assert.deepEqual(res.body.streams.slice(0, 2).map((s: any) => s.ether.id), ["a1a1a1a1.par2", "b2b2b2b2.par2"].map((k) => I.releaseId(k)));
+  assert.equal(res.body.streams.length, 3);
   const s = res.body.streams[0];
   assert.equal(s.name, "Easynews");
   assert.equal(s.title, "Nova Quartet - Silver Lanes (2019) [FLAC]");
@@ -252,8 +258,8 @@ test("caps: search cache keeps 100 entries and drops the oldest", () => {
   for (let i = 0; i < 105; i++) search(`Word${i} Other${i}`);
   const keys = Array.from(fake.kv.keys()).filter((k) => k.startsWith("ms:"));
   assert.equal(keys.length, 100);
-  assert.ok(keys.includes(I.searchCacheKey("Word104 Other104", false)));
-  assert.ok(!keys.includes(I.searchCacheKey("Word0 Other0", false)));
+  assert.ok(keys.includes(I.searchCacheKey("Word104 Other104", false, "tester")));
+  assert.ok(!keys.includes(I.searchCacheKey("Word0 Other0", false, "tester")));
 });
 
 test("search: extra pages are skipped when under 5 s of the call budget remain", () => {
