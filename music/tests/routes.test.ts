@@ -116,10 +116,10 @@ test("storeRelease: merges into the record and caps the number of records, dropp
   assert.ok(keys.includes(`r:emc${MAX_RELEASE_ENTRIES + 4}`), "newest record kept");
 });
 
-test("releaseId: stable, hex, no underscore, within 64 characters", () => {
-  const a = releaseId("Poster <p@x>", "Artist - Album (2019) [FLAC]");
-  assert.equal(a, releaseId("poster <p@x>", "artist   album 2019 flac"));
-  assert.notEqual(a, releaseId("other", "Artist - Album (2019) [FLAC]"));
+test("releaseId: stable per set id, hex, no underscore, within 64 characters", () => {
+  const a = releaseId("540add7cd768eaed582fe6e3ff66dd5e.par2");
+  assert.equal(a, releaseId(" 540ADD7cd768eaed582fe6e3ff66dd5e.par2"));
+  assert.notEqual(a, releaseId("other.par2"));
   assert.match(a, /^em[0-9a-f]+$/);
   assert.ok(a.length <= 64);
 });
@@ -131,8 +131,8 @@ test("search: category 2000 answers empty and makes no HTTP call", () => {
   assert.equal(fake.requests.length, 0);
 });
 
-test("search: a music category sends one AUDIO search and answers empty until grouping exists", () => {
-  fake.setRoute(() => ({ status: 200, body: JSON.stringify({ data: [], downURL: "https://dl.easynews.test/dl", dlFarm: "f", dlPort: "443", sid: "s", numPages: 1 }) }));
+test("search: a music category sends one AUDIO search with 100 rows per page", () => {
+  fake.setRoute(() => ({ status: 200, body: JSON.stringify({ data: [], sid: "s", numPages: 1 }) }));
   const res = plugin.handle({ method: "GET", path: "/ether/search", query: { query: "Artist Album", category: "3000,3010,3040" } });
   assert.equal(res.status, 200);
   assert.deepEqual(res.body, { streams: [] });
@@ -140,7 +140,7 @@ test("search: a music category sends one AUDIO search and answers empty until gr
   const u = new URL(fake.requests[0].url);
   assert.equal(u.searchParams.get("fty[]"), "AUDIO");
   assert.equal(u.searchParams.get("gps"), "Artist Album");
-  assert.equal(u.searchParams.get("pby"), "250");
+  assert.equal(u.searchParams.get("pby"), "100");
 });
 
 test("search: no login answers 401 without an HTTP call", () => {

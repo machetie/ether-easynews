@@ -156,6 +156,8 @@ function isTimeoutFault(e: unknown): boolean {
 
 // ── Copied (src/plugin.ts L775-L835 row types and buildSearchUrl, L837-L962 parsers) ──
 type SlimRow = {
+  // Easynews set id (setid, else set, else colid): one set = one release. "" when the row has none.
+  setid: string;
   hash: string;
   itemId: string;
   fn: string;
@@ -276,6 +278,7 @@ function parseEasynewsJson(rawBody: string): SearchPayload {
       const ext = String(it[11] || "").trim();
       if (!hash || !ext || fn.trimStart().startsWith("._")) continue;
       rows.push({
+        setid: "",
         hash,
         itemId: "",
         fn,
@@ -318,6 +321,7 @@ function parseEasynewsJson(rawBody: string): SearchPayload {
       const bpsNum = Number(obj.bps ?? 0);
 
       rows.push({
+        setid: String(obj.setid ?? obj.set ?? obj.colid ?? "").trim(),
         hash,
         itemId,
         fn,
@@ -383,7 +387,10 @@ function buildDownloadUrl(t: OpenTarget): string {
     const base = (t.downURL || `${EASYNEWS_BASE}/dl`).replace(/\/+$/, "");
     return `${base}/${encodeURIComponent(t.dlFarm)}/${encodeURIComponent(t.dlPort)}/${filePart}${qs}`;
   }
-  if (idPart && t.sid && t.sig) {
+  // Audio searches answer without downURL/dlFarm/dlPort: use the /dl/auto/443/ form (the live probe of
+  // 2026-12-04 got 302 to <name>.easynews.com:443, then 206). Changed from the video plugin, which
+  // needed an id that the hash does not already end with.
+  if (!t.downURL && t.sid && t.sig) {
     return `${EASYNEWS_BASE}/dl/auto/443/${filePart}${qs}`;
   }
   const base = (t.downURL || `${EASYNEWS_BASE}/dl`).replace(/\/+$/, "");
@@ -426,8 +433,9 @@ function normalizeSettings(raw: Record<string, unknown>): MusicSettings {
 
 type ReleaseFile = { path: string; size: number; target: OpenTarget };
 type StoredRelease = { name: string; files: ReleaseFile[]; at: number };
-// What groupIntoReleases returns: one album from one poster, files in play order.
-type GroupedRelease = { name: string; poster: string; files: ReleaseFile[] };
+// What groupIntoReleases returns: one Easynews set, files in play order.
+// `key` is the Easynews set id (or the poster + subject stem fallback); the release id comes from it.
+type GroupedRelease = { key: string; name: string; poster: string; files: ReleaseFile[] };
 // A parsed row plus the open target built from its search answer.
 type MusicRow = SlimRow & { target: OpenTarget };
 
@@ -435,10 +443,10 @@ function normaliseReleaseName(name: string): string {
   return name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
-// Stable across searches: the same poster and release name always give the same id.
+// Stable across searches: the same set key (Easynews setid) always gives the same id.
 // "em" + two FNV hashes, hex only (no "_"), 18 characters.
-function releaseId(poster: string, name: string): string {
-  const base = poster.trim().toLowerCase() + "|" + normaliseReleaseName(name);
+function releaseId(key: string): string {
+  const base = key.trim().toLowerCase();
   return "em" + fnv1aHex(base) + fnv1aHex("m|" + base);
 }
 
@@ -449,7 +457,12 @@ function mergeRelease(existing: StoredRelease | null, incoming: { name: string; 
   const files: ReleaseFile[] = existing ? existing.files.map((f) => ({ ...f })) : [];
   const pos = new Map<string, number>();
   files.forEach((f, i) => pos.set(f.path, i));
-  for (const f of incoming.files) {
+  // The release name can differ between searches (it is picked by query words); keep the stored one
+  // so the same file is not stored twice under two names.
+  const inPrefix = incoming.name + "/";
+  const keepPrefix = existing ? existing.name + "/" : "";
+  for (const raw of incoming.files) {
+    const f = existing && raw.path.startsWith(inPrefix) ? { ...raw, path: keepPrefix + raw.path.slice(inPrefix.length) } : raw;
     const i = pos.get(f.path);
     if (i !== undefined) {
       files[i] = { path: f.path, size: f.size, target: f.target };
@@ -473,30 +486,35 @@ function readRelease(id: string): StoredRelease | null {
   }
 }
 
+// Keeps at most `cap` records under `prefix` (counting the one about to be written under `keep`),
+// dropping the oldest by `at`.
+function dropOldest(prefix: string, cap: number, keep: string): void {
+  const keys = ether.kv.list(prefix);
+  if (!Array.isArray(keys) || keys.length < cap || keys.includes(keep)) return;
+  const aged = keys.map((k) => {
+    let t = 0;
+    try {
+      t = Number((JSON.parse(ether.kv.get(k) || "{}") as { at?: number }).at) || 0;
+    } catch {
+      t = 0;
+    }
+    return { k, t };
+  });
+  aged.sort((x, y) => x.t - y.t || (x.k < y.k ? -1 : 1));
+  for (const old of aged.slice(0, keys.length - cap + 1)) {
+    try {
+      ether.kv.delete(old.k);
+    } catch {
+      // Ignore.
+    }
+  }
+}
+
 // Writes the merged record and keeps at most MAX_RELEASE_ENTRIES records, dropping the oldest by `at`.
 function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number): StoredRelease {
   const merged = mergeRelease(readRelease(id), incoming, at);
   try {
-    const keys = ether.kv.list("r:");
-    if (Array.isArray(keys) && keys.length >= MAX_RELEASE_ENTRIES && !keys.includes("r:" + id)) {
-      const aged = keys.map((k) => {
-        let t = 0;
-        try {
-          t = Number((JSON.parse(ether.kv.get(k) || "{}") as { at?: number }).at) || 0;
-        } catch {
-          t = 0;
-        }
-        return { k, t };
-      });
-      aged.sort((a, b) => a.t - b.t || (a.k < b.k ? -1 : 1));
-      for (const old of aged.slice(0, keys.length - MAX_RELEASE_ENTRIES + 1)) {
-        try {
-          ether.kv.delete(old.k);
-        } catch {
-          // Ignore.
-        }
-      }
-    }
+    dropOldest("r:", MAX_RELEASE_ENTRIES, "r:" + id);
     ether.kv.put("r:" + id, JSON.stringify(merged));
   } catch {
     // Non-fatal.
@@ -504,12 +522,241 @@ function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[]
   return merged;
 }
 
-// ── Grouping ──────────────────────────────────────────────────────────────────
+// ── Grouping (design 7) ───────────────────────────────────────────────────────
 
-// TODO(M2): group audio rows into releases (same poster + subject stem + time window), order tracks,
-// drop images and duplicates, match against the query. Until then nothing is returned.
-function groupIntoReleases(_rows: MusicRow[], _query: string): GroupedRelease[] {
-  return [];
+const MIN_AUDIO_BYTES = 40000;
+const ALBUM_IMAGE_BYTES = 150 * 1024 * 1024;
+
+// Lower case, diacritics off, punctuation and "_" to spaces; one-letter words are ignored.
+function foldWords(text: string): string[] {
+  const folded = text.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ");
+  return folded.split(" ").filter((w) => w && (w.length > 1 || !/^[a-z0-9]$/.test(w)));
+}
+
+function cleanName(s: string): string {
+  return s
+    .replace(/[\[(]\s*\d+\s*\/\s*\d+\s*[\])]/g, " ")
+    .replace(/\byEnc\b.*$/i, " ")
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s\-–—:]+|[\s\-–—:]+$/g, "")
+    .replace(/[\/\\]+/g, " ")
+    .trim();
+}
+
+function isAutoUnrar(subject: string): boolean {
+  return /AutoUnRAR\)\s*$/i.test(subject);
+}
+
+// (a) the quoted archive name without .partNN.rar / .rar / .rNN.
+function archiveName(subject: string): string {
+  const m = /"([^"]+)"/.exec(subject);
+  // A quoted name that is not an archive is a plain file name, not a release name.
+  if (!m || !/\.(rar|r\d{2,3}|par2|zip)$/i.test(m[1])) return "";
+  return cleanName(m[1].replace(/\.part\d+\.rar$/i, "").replace(/\.(rar|r\d{2,3}|par2|zip)$/i, ""));
+}
+
+// (b) the subject text before the quoted file name, without part counters and yEnc tails.
+function subjectHead(subject: string): string {
+  const qi = subject.indexOf('"');
+  return cleanName(qi >= 0 ? subject.slice(0, qi) : subject);
+}
+
+function commonFilePrefix(fns: string[]): string {
+  if (fns.length < 2) return "";
+  let p = fns[0];
+  for (const f of fns) {
+    let i = 0;
+    while (i < p.length && i < f.length && p[i].toLowerCase() === f[i].toLowerCase()) i++;
+    p = p.slice(0, i);
+  }
+  p = cleanName(p.replace(/[\s\-_.\d]+$/, ""));
+  return p.length >= 6 ? p : "";
+}
+
+function wordShare(text: string, qwords: string[]): number {
+  if (qwords.length === 0) return 0;
+  const have = new Set(foldWords(text));
+  let n = 0;
+  for (const w of qwords) if (have.has(w)) n++;
+  return n / qwords.length;
+}
+
+// Release name: the form the plan prefers first ((a) for AutoUnRAR sets, else (b)); another candidate
+// from the same set (the other form, the common file name prefix) wins only with a strictly larger
+// share of the query words.
+function pickReleaseName(rows: MusicRow[], qwords: string[]): string {
+  const prim: string[] = [];
+  const alt: string[] = [];
+  for (const r of rows) {
+    const a = archiveName(r.subject);
+    const b = subjectHead(r.subject);
+    const [p, o] = isAutoUnrar(r.subject) ? [a || b, b] : [b || a, a];
+    if (p && !prim.includes(p) && prim.length < 8) prim.push(p);
+    if (o && !alt.includes(o) && alt.length < 8) alt.push(o);
+  }
+  const fp = commonFilePrefix(rows.map((r) => r.fn));
+  const cands = [...prim, ...alt, ...(fp ? [fp] : [])];
+  let best = "";
+  let bestShare = -1;
+  for (const c of cands) {
+    const sh = wordShare(c, qwords);
+    if (sh > bestShare) {
+      best = c;
+      bestShare = sh;
+    }
+  }
+  return (best || "Easynews audio").slice(0, 150);
+}
+
+// Disc then track from a file name: "01 - x", "01-x", "1-03 x", "0204 - x", "CD2/03 x".
+function discTrack(fn: string): { disc: number; track: number } {
+  let disc = 1;
+  const dm = /(?:^|[\/\\\s_\-\[(])(?:cd|disc|disk)\s*0*(\d{1,2})(?=\D|$)/i.exec(fn);
+  if (dm) disc = Number(dm[1]) || 1;
+  const base = fn.replace(/^.*[\/\\]/, "").trim();
+  let m = /^(\d{1,2})-(\d{2,3})(?=\D|$)/.exec(base);
+  if (m) return { disc: Number(m[1]) || 1, track: Number(m[2]) };
+  m = /^(\d{2})(\d{2})(?=\D|$)/.exec(base);
+  if (m) return { disc: Number(m[1]) || 1, track: Number(m[2]) };
+  m = /^(\d{1,3})(?=\D|$)/.exec(base);
+  if (m) return { disc, track: Number(m[1]) };
+  return { disc, track: 1e6 };
+}
+
+function groupKey(r: MusicRow): string {
+  if (r.setid) return r.setid;
+  return "x|" + r.poster.trim().toLowerCase() + "|" + normaliseReleaseName(subjectHead(r.subject) || r.subject);
+}
+
+function isAudioRow(r: MusicRow, allowPassworded: boolean): boolean {
+  let ext = r.ext.toLowerCase();
+  if (ext && !ext.startsWith(".")) ext = "." + ext;
+  if (!AUDIO_EXTS.has(ext)) return false;
+  if (r.virus) return false;
+  if (r.passwd && !allowPassworded) return false;
+  if (r.size < MIN_AUDIO_BYTES) return false;
+  return !r.fn.trimStart().startsWith("._");
+}
+
+function groupIntoReleases(rows: MusicRow[], query: string, allowPassworded = false): GroupedRelease[] {
+  const qwords = Array.from(new Set(foldWords(query)));
+  if (qwords.length === 0) return [];
+  const need = Math.max(Math.ceil(qwords.length * 0.6), Math.min(2, qwords.length));
+
+  const sets = new Map<string, MusicRow[]>();
+  for (const r of rows) {
+    if (!isAudioRow(r, allowPassworded)) continue;
+    const k = groupKey(r);
+    const list = sets.get(k);
+    if (list) list.push(r);
+    else sets.set(k, [r]);
+  }
+
+  const ranked: Array<GroupedRelease & { share: number; total: number }> = [];
+  for (const [key, all] of sets) {
+    const seen = new Set<string>();
+    const uniq: MusicRow[] = [];
+    for (const r of all) {
+      const d = `${r.fn}\u0000${r.ext.toLowerCase()}\u0000${r.size}`;
+      if (seen.has(d)) continue;
+      seen.add(d);
+      uniq.push(r);
+    }
+    if (uniq.length === 1 && uniq[0].size > ALBUM_IMAGE_BYTES) continue;
+    const ordered = uniq
+      .map((r) => ({ r, ...discTrack(r.fn) }))
+      .sort((a, b) => a.disc - b.disc || a.track - b.track || (a.r.fn < b.r.fn ? -1 : a.r.fn > b.r.fn ? 1 : 0))
+      .map((x) => x.r);
+
+    const name = pickReleaseName(ordered, qwords);
+    const have = new Set([...foldWords(name), ...ordered.flatMap((r) => foldWords(r.fn))]);
+    let found = 0;
+    for (const w of qwords) if (have.has(w)) found++;
+    if (found < need) continue;
+
+    const files: ReleaseFile[] = ordered.map((r) => ({ path: `${name}/${r.fn}${r.ext}`, size: r.size, target: r.target }));
+    ranked.push({
+      key,
+      name,
+      poster: ordered[0].poster,
+      files,
+      share: wordShare(name, qwords),
+      total: files.reduce((sum, f) => sum + f.size, 0),
+    });
+  }
+  ranked.sort((a, b) => b.share - a.share || b.files.length - a.files.length || b.total - a.total || (a.key < b.key ? -1 : 1));
+  return ranked.map(({ key, name, poster, files }) => ({ key, name, poster, files }));
+}
+
+// ── Search calls and cache (design 8) ─────────────────────────────────────────
+
+const SEARCH_PAGE_SIZE = 100;
+const SEARCH_MAX_PAGES = 4;
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_ENTRIES = 100;
+// Pages 2.. are asked only when this much of the call budget is left.
+const EXTRA_PAGES_MIN_BUDGET_MS = 5000;
+const MAX_CACHED_RELEASES = 100;
+
+// http.fetchMany returns each entry flat ({status, headers, body}) or as {error}; older drafts nested
+// the answer under `response`. Accept both. (Copied from src/plugin.ts L1033-L1047.)
+type FetchManyEntry = {
+  error?: unknown;
+  status?: number;
+  body?: string;
+  response?: { status: number; body?: string };
+};
+
+function fanoutResponse(entry: FetchManyEntry | undefined): { status: number; body?: string } | null {
+  if (!entry || entry.error) return null;
+  if (entry.response && typeof entry.response.status === "number") return entry.response;
+  if (typeof entry.status === "number") return { status: entry.status, body: entry.body };
+  return null;
+}
+
+function searchCacheKey(query: string, allowPassworded: boolean): string {
+  const base = foldWords(query).join(" ") + "|" + (allowPassworded ? "p" : "");
+  return "ms:" + fnv1aHex(base) + fnv1aHex("s|" + base);
+}
+
+function readSearchCache(key: string): GroupedRelease[] | null {
+  try {
+    const raw = ether.kv.get(key);
+    if (!raw) return null;
+    const rec = JSON.parse(raw) as { at?: number; releases?: GroupedRelease[] };
+    if (!rec || !Array.isArray(rec.releases) || typeof rec.at !== "number") return null;
+    if (Date.now() - rec.at > SEARCH_CACHE_TTL_MS) return null;
+    return rec.releases;
+  } catch {
+    return null;
+  }
+}
+
+function writeSearchCache(key: string, releases: GroupedRelease[]): void {
+  try {
+    dropOldest("ms:", SEARCH_CACHE_ENTRIES, key);
+    ether.kv.put(key, JSON.stringify({ at: Date.now(), releases: releases.slice(0, MAX_CACHED_RELEASES) }));
+  } catch {
+    // Non-fatal.
+  }
+}
+
+function payloadRows(payload: SearchPayload): MusicRow[] {
+  return payload.rows.map((r) => ({
+    ...r,
+    target: {
+      downURL: payload.downURL,
+      dlFarm: payload.dlFarm,
+      dlPort: payload.dlPort,
+      sid: payload.sid,
+      hash: r.hash,
+      itemId: r.itemId,
+      fn: r.fn,
+      ext: r.ext,
+      sig: r.sig,
+    },
+  }));
 }
 
 // ── Route handlers ────────────────────────────────────────────────────────────
@@ -591,59 +838,75 @@ function handleSearch(req: Request) {
   const password = readPassword();
   if (!settings.username || !password) return noLogin();
 
-  const url = buildSearchUrl(query, { advancedSearch: false, sortOrder: "relevance" }, 250, "AUDIO", 1);
-  let payload: SearchPayload;
-  try {
-    const resp = ether.http.fetch({
-      method: "GET",
-      url,
-      headers: { Authorization: authHeader(settings.username, password), "User-Agent": USER_AGENT, Accept: "application/json, */*;q=0.9" },
-      timeoutMs: callBudgetTimeoutMs(SEARCH_ROUTE_CAP_MS),
-    });
-    if (resp.status === 401 || resp.status === 403) {
-      return { status: 502, body: { error: { code: "auth", message: "Easynews rejected the configured username or password." } } };
+  const cacheKey = searchCacheKey(query, settings.allowPassworded);
+  let grouped = readSearchCache(cacheKey);
+  if (!grouped) {
+    const headers = { Authorization: authHeader(settings.username, password), "User-Agent": USER_AGENT, Accept: "application/json, */*;q=0.9" };
+    const searchOpts = { advancedSearch: false, sortOrder: "relevance" };
+    let first: SearchPayload;
+    try {
+      const resp = ether.http.fetch({
+        method: "GET",
+        url: buildSearchUrl(query, searchOpts, SEARCH_PAGE_SIZE, "AUDIO", 1),
+        headers,
+        timeoutMs: callBudgetTimeoutMs(SEARCH_ROUTE_CAP_MS),
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        return { status: 502, body: { error: { code: "auth", message: "Easynews rejected the configured username or password." } } };
+      }
+      if (resp.status === 429) {
+        return { status: 429, body: { error: { code: "rate_limited", message: "Easynews is rate limiting search requests.", retryAfterSeconds: 30 } } };
+      }
+      if (resp.status < 200 || resp.status >= 300) {
+        return { status: 502, body: { error: { code: "upstream_unavailable", message: `Easynews returned HTTP ${resp.status}.` } } };
+      }
+      first = parseEasynewsJson(resp.body || "");
+    } catch (e: unknown) {
+      const err = e as { code?: string; message?: string };
+      const code = err?.code === "auth" ? "auth" : isTimeoutFault(e) ? "timeout" : "upstream_unavailable";
+      return { status: 502, body: { error: { code, message: cleanErrorMessage(err?.message, "Could not reach Easynews.") } } };
     }
-    if (resp.status === 429) {
-      return { status: 429, body: { error: { code: "rate_limited", message: "Easynews is rate limiting search requests.", retryAfterSeconds: 30 } } };
+
+    let rows = payloadRows(first);
+    const lastPage = Math.min(first.numPages, SEARCH_MAX_PAGES);
+    if (lastPage > 1 && callBudgetLeftMs() >= EXTRA_PAGES_MIN_BUDGET_MS) {
+      const pageTimeout = Math.max(1500, Math.min(6000, callBudgetLeftMs()));
+      const reqs = [];
+      for (let p = 2; p <= lastPage; p++) {
+        reqs.push({ method: "GET", url: buildSearchUrl(query, searchOpts, SEARCH_PAGE_SIZE, "AUDIO", p), headers, timeoutMs: pageTimeout });
+      }
+      let batch: Array<FetchManyEntry | undefined> = [];
+      try {
+        batch = ether.http.fetchMany(reqs, { concurrency: Math.min(4, reqs.length) });
+      } catch {
+        // Extra pages are optional: keep page 1.
+      }
+      for (const entry of batch) {
+        const resp = fanoutResponse(entry);
+        if (resp && resp.status >= 200 && resp.status < 300 && resp.body) {
+          try {
+            rows = rows.concat(payloadRows(parseEasynewsJson(resp.body)));
+          } catch {
+            // Ignore a malformed extra page.
+          }
+        }
+      }
     }
-    if (resp.status < 200 || resp.status >= 300) {
-      return { status: 502, body: { error: { code: "upstream_unavailable", message: `Easynews returned HTTP ${resp.status}.` } } };
-    }
-    payload = parseEasynewsJson(resp.body || "");
-  } catch (e: unknown) {
-    const err = e as { code?: string; message?: string };
-    const code = err?.code === "auth" ? "auth" : isTimeoutFault(e) ? "timeout" : "upstream_unavailable";
-    return { status: 502, body: { error: { code, message: cleanErrorMessage(err?.message, "Could not reach Easynews.") } } };
+    grouped = groupIntoReleases(rows, query, settings.allowPassworded);
+    writeSearchCache(cacheKey, grouped);
   }
 
-  const rows: MusicRow[] = payload.rows.map((r) => ({
-    ...r,
-    target: {
-      downURL: payload.downURL,
-      dlFarm: payload.dlFarm,
-      dlPort: payload.dlPort,
-      sid: payload.sid,
-      hash: r.hash,
-      itemId: r.itemId,
-      fn: r.fn,
-      ext: r.ext,
-      sig: r.sig,
-    },
-  }));
-
   const now = Date.now();
-  const streams = groupIntoReleases(rows, query)
-    .slice(0, settings.maxReleases)
-    .map((g) => {
-      const id = releaseId(g.poster, g.name);
-      const rec = storeRelease(id, g, now);
-      const size = g.files.reduce((sum, f) => sum + f.size, 0);
-      return {
-        name: "Easynews",
-        title: rec.name,
-        ether: { lazy: true, id, releaseName: rec.name, ...(size > 0 ? { size } : {}) },
-      };
-    });
+  const streams = grouped.slice(0, settings.maxReleases).map((g) => {
+    const id = releaseId(g.key);
+    const rec = storeRelease(id, g, now);
+    const size = g.files.reduce((sum, f) => sum + f.size, 0);
+    return {
+      name: "Easynews",
+      title: rec.name,
+      ether: { lazy: true, id, releaseName: rec.name, ...(size > 0 ? { size } : {}) },
+    };
+  });
   return { status: 200, body: { streams } };
 }
 
@@ -722,6 +985,10 @@ export const _internals = {
   readRelease,
   storeRelease,
   groupIntoReleases,
+  discTrack,
+  pickReleaseName,
+  searchCacheKey,
+  dropOldest,
   wantsMusic,
   fnv1aHex,
   base64EncodeUtf8,
