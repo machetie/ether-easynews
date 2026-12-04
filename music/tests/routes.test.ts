@@ -37,9 +37,9 @@ test("files: lists path and size in stored order", () => {
   assert.deepEqual(res.body.files, [1, 2, 3].map((n) => ({ path: `Artist - Album/Track ${n}.flac`, size: 1000 + n })));
 });
 
-test("files and open: unknown id answers 404", () => {
-  assert.equal(get("/ether/files/emnone").status, 404);
-  assert.equal(open("emnone").status, 404);
+test("files and open: unknown id answers 410 gone", () => {
+  assert.equal(get("/ether/files/emnone").status, 410);
+  assert.equal(open("emnone").status, 410);
 });
 
 test("open: fileIndex round trip returns the download URL and Basic header", () => {

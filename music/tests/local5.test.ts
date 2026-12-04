@@ -261,3 +261,56 @@ test("open refresh: writes a log line when ether.log exists, and a throwing log 
   assert.equal(open(id2, { fileIndex: "0" }).status, 200);
   delete (globalThis as any).ether.log;
 });
+
+// ── local.6: a forgotten release is rebuilt from the file path, else 410 ──
+
+function forgotten() {
+  clock = T0;
+  fake.setRoute(() => album("old", "sid-old"));
+  const id = search("Alpha Beta").body.streams[0].ether.id;
+  const rec = JSON.parse(fake.kv.get("r:" + id) as string);
+  fake.kv.delete("r:" + id);
+  const ix = JSON.parse(fake.kv.get("ix:r") as string);
+  ix.keys = ix.keys.filter((k: string) => k !== "r:" + id);
+  fake.kv.set("ix:r", JSON.stringify(ix));
+  clock = T0 + 60 * 1000;
+  return { id, path: rec.files[1].path as string };
+}
+
+test("open unknown id: file param rebuilds the record, indexes it and serves the file", () => {
+  const { id, path } = forgotten();
+  const lines: any[] = [];
+  (globalThis as any).ether.log = (level: string, msg: string, f: any) => void lines.push({ msg, f });
+  fake.setRoute(() => album("new", "sid-new"));
+  const n = fake.requests.length;
+  const res = open(id, { file: path });
+  delete (globalThis as any).ether.log;
+  assert.equal(res.status, 200);
+  assert.match(res.body.url, /new2/);
+  assert.equal(fake.requests.length, n + 4);
+  assert.ok(fake.kv.has("r:" + id), "record back in KV");
+  assert.ok(JSON.parse(fake.kv.get("ix:r") as string).keys.includes("r:" + id), "and in the index");
+  assert.match(lines[0].msg, /^rebuild ok/);
+});
+
+test("open unknown id: the set missing from the answer, no file param, or an unknown path answer 410", () => {
+  const { id, path } = forgotten();
+  fake.setRoute(() => answer([], "sid-x"));
+  let res = open(id, { file: path });
+  assert.equal(res.status, 410);
+  assert.equal(res.body.error.code, "gone");
+  assert.equal(res.body.error.message, "Release expired; search again.");
+  assert.ok(!fake.kv.has("r:" + id));
+  const n = fake.requests.length;
+  assert.equal(open(id).status, 410);
+  assert.equal(open(id, { fileIndex: "0" }).status, 410);
+  assert.equal(fake.requests.length, n, "no file hint, no HTTP call");
+  fake.setRoute(() => album("new", "sid-new"));
+  assert.equal(open(id, { file: "Alpha Beta/Nope.mp3" }).status, 410);
+});
+
+test("files unknown id answers 410 gone", () => {
+  const res = files("emnone");
+  assert.equal(res.status, 410);
+  assert.equal(res.body.error.code, "gone");
+});

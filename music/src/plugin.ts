@@ -630,9 +630,9 @@ function putRelease(id: string, rec: StoredRelease): void {
 
 // Writes the merged record and keeps at most MAX_RELEASE_ENTRIES records, dropping the oldest written
 // (one index read, one index write, the record write and the deletes).
-function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at): StoredRelease {
+function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at, q?: string): StoredRelease {
   const ix = loadIndex("r");
-  const merged = planRelease(id, incoming, at, targetsAt, ix);
+  const merged = planRelease(id, incoming, at, targetsAt, ix, q);
   saveIndex(ix);
   putRelease(id, merged);
   return merged;
@@ -1129,10 +1129,14 @@ function handleSearch(req: Request) {
   return { status: 200, body: { streams } };
 }
 
+function gone() {
+  return { status: 410, body: { error: { code: "gone", message: "Release expired; search again." } } };
+}
+
 function handleFiles(req: Request) {
   const id = safeDecode(req.path.slice("/ether/files/".length)).trim();
   const rec = id ? readRelease(id) : null;
-  if (!rec) return notFound("Release expired; search again.");
+  if (!rec) return gone();
   touchRelease(id);
   return { status: 200, body: { files: rec.files.map((f) => ({ path: f.path, size: f.size })) } };
 }
@@ -1160,9 +1164,9 @@ function cleanReleaseQuery(name: string): string {
   return words.join(" ").trim() || name;
 }
 
-function logRefresh(fields: Record<string, unknown>): void {
+function logRefresh(fields: Record<string, unknown>, kind = "refresh"): void {
   try {
-    if (typeof ether.log === "function") ether.log("info", "refresh " + fields.outcome, fields);
+    if (typeof ether.log === "function") ether.log("info", kind + " " + fields.outcome, fields);
   } catch {
     // Logging never affects the answer.
   }
@@ -1171,9 +1175,12 @@ function logRefresh(fields: Record<string, unknown>): void {
 // Searches Easynews (pages 1-4, audio, relevance, one parallel fetchMany) for the query that found the release
 // (stored `q`, else a cleaned name) to renew the stale or incomplete targets of record `id`. Returns the merged
 // and stored record, or null on any failure. Reads and writes no search cache.
-function refreshRelease(id: string, rec: StoredRelease, password: string): StoredRelease | null {
+// With rec === null (record forgotten) the release is rebuilt from `hintName` (the first path segment Ether sent)
+// and stored through the normal index path ("rebuild" in the log).
+function refreshRelease(id: string, rec: StoredRelease | null, password: string, hintName = ""): StoredRelease | null {
   const t0 = Date.now();
-  const query = rec.q || cleanReleaseQuery(rec.name);
+  const kind = rec ? "refresh" : "rebuild";
+  const query = rec?.q || cleanReleaseQuery(rec ? rec.name : hintName);
   let outcome = "error";
   let status: number | undefined;
   try {
@@ -1221,14 +1228,19 @@ function refreshRelease(id: string, rec: StoredRelease, password: string): Store
       return null;
     }
     const now = Date.now();
-    const merged = mergeRelease(rec, group, now, now, query);
-    putRelease(id, merged);
+    let merged: StoredRelease;
+    if (rec) {
+      merged = mergeRelease(rec, group, now, now, query);
+      putRelease(id, merged);
+    } else {
+      merged = storeRelease(id, group, now, now, query);
+    }
     outcome = "ok";
     return merged;
   } catch {
     return null;
   } finally {
-    logRefresh({ id, query, outcome, ms: Date.now() - t0, ...(status !== undefined ? { status } : {}) });
+    logRefresh({ id, query, outcome, ms: Date.now() - t0, ...(status !== undefined ? { status } : {}) }, kind);
   }
 }
 
@@ -1237,10 +1249,21 @@ function refreshRelease(id: string, rec: StoredRelease, password: string): Store
 function handleOpen(req: Request) {
   const id = safeDecode(req.path.slice("/ether/open/".length)).trim();
   let rec = id ? readRelease(id) : null;
-  if (!rec) return notFound("Release expired; search again.");
-  touchRelease(id);
-
   const fileParam = q(req, "file");
+  if (!rec) {
+    // Forgotten record: rebuild it from the file path's release name, else tell Ether it is gone.
+    const hint = fileParam.split("/")[0].trim();
+    const password0 = readPassword();
+    if (!id || !hint || !readSettings().username || !password0) return gone();
+    rec = refreshRelease(id, null, password0, hint);
+    if (!rec || !rec.files.some((f) => f.path === fileParam)) {
+      if (rec) logRefresh({ id, outcome: "no_file" }, "rebuild");
+      return gone();
+    }
+  } else {
+    touchRelease(id);
+  }
+
   const indexParam = q(req, "fileIndex");
   let pick = -1;
   if (fileParam) {
