@@ -1157,16 +1157,20 @@ const FORMAT_TOKEN = /^(flac|mp3|aac|alac|wav|\d+bit|\d+-bit|\d+khz|vinyl|web|cd
 // quality words are removed ("Fleetwood Mac - 1977 - Rumours [24bit 96kHz Vinyl FLAC]" -> "Fleetwood Mac Rumours").
 // An empty result falls back to the name itself.
 function cleanReleaseQuery(name: string): string {
-  const words = name
-    .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
-    .split(/\s+/)
-    .filter((w) => w && !/^\d+$/.test(w) && !FORMAT_TOKEN.test(w));
+  let base = name.replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ");
+  // Scene-style names: "Artist-Album-2LP-24BIT-FLAC-1998-GROUP".
+  // Scene style = at least three unspaced hyphens; its last token (no spaces) is the group tag.
+  if ((name.match(/\S-\S/g) || []).length >= 3) base = base.replace(/-[^-\s]*\s*$/, "");
+  // "-" "_" "." are separators here; a leading "-" would read as an exclude in Easynews search.
+  const words = base
+    .split(/[\s_.\-]+/)
+    .filter((w) => w && !/^\d+$/.test(w) && !/^(\d+lp|cd\d*|disc\d*|\d+cd)$/i.test(w) && !FORMAT_TOKEN.test(w));
   return words.join(" ").trim() || name;
 }
 
 function logRefresh(fields: Record<string, unknown>, kind = "refresh"): void {
   try {
-    if (typeof ether.log === "function") ether.log("info", kind + " " + fields.outcome, fields);
+    if (typeof ether.log === "function") ether.log("info", `${kind} ${fields.outcome} q="${String(fields.query ?? "")}"${fields.status !== undefined ? " status=" + fields.status : ""} ms=${String(fields.ms ?? "")}`, fields);
   } catch {
     // Logging never affects the answer.
   }

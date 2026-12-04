@@ -194,6 +194,8 @@ test("cleaner: bracket groups, numbers and format words go", () => {
   assert.equal(I.cleanReleaseQuery("Fleetwood Mac - 1977 - Rumours [24bit 96kHz Vinyl FLAC]"), "Fleetwood Mac Rumours");
   assert.equal(I.cleanReleaseQuery("Alpha Beta (Deluxe Edition) - 2011 {WEB} FLAC"), "Alpha Beta");
   assert.equal(I.cleanReleaseQuery("1977"), "1977");
+  assert.equal(I.cleanReleaseQuery("Massive Attack-Mezzanine-2LP-(UK)-24BIT-FLAC-1998-REETKEVER"), "Massive Attack Mezzanine");
+  assert.equal(I.cleanReleaseQuery("Fleetwood_Mac-Rumours-CD2-WEB-FLAC-2004"), "Fleetwood Mac Rumours");
 });
 
 test("q: search stores the query; a merge keeps it when none is given", () => {
