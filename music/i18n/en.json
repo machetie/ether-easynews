@@ -1,0 +1,11 @@
+{
+  "allow_passworded_hint": "Keep audio files that Easynews flags as passworded, which are often playable but sometimes not.",
+  "allow_passworded_label": "Keep password-flagged audio",
+  "max_releases_hint": "Most releases returned for one music search (1 to 100).",
+  "max_releases_label": "Maximum releases per search",
+  "password_hint": "Your Easynews account password, stored encrypted by Ether.",
+  "password_label": "Easynews password",
+  "summary": "Search Easynews for music albums and tracks.",
+  "username_hint": "Your Easynews account username.",
+  "username_label": "Easynews username"
+}

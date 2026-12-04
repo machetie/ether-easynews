@@ -1,0 +1,32 @@
+{
+  "fields": [
+    {
+      "hint": "$t:username_hint",
+      "key": "username",
+      "kind": "text",
+      "label": "$t:username_label",
+      "required": true
+    },
+    {
+      "hint": "$t:password_hint",
+      "key": "password",
+      "kind": "secret",
+      "label": "$t:password_label",
+      "required": true
+    },
+    {
+      "default": 25,
+      "hint": "$t:max_releases_hint",
+      "key": "maxReleases",
+      "kind": "number",
+      "label": "$t:max_releases_label"
+    },
+    {
+      "default": false,
+      "hint": "$t:allow_passworded_hint",
+      "key": "allowPassworded",
+      "kind": "bool",
+      "label": "$t:allow_passworded_label"
+    }
+  ]
+}

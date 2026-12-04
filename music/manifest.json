@@ -1,0 +1,65 @@
+{
+  "description": "Search Easynews for music albums and stream the tracks through Ether's music plugin.",
+  "ether": {
+    "author": {
+      "name": "drondeseries"
+    },
+    "capabilities": [
+      "stream_source"
+    ],
+    "contributes": {
+      "source": {
+        "class": "direct",
+        "search": {
+          "categories": [
+            3000
+          ]
+        }
+      }
+    },
+    "icon": "assets/icon.svg",
+    "kind": "source",
+    "license": "MIT",
+    "permissions": {
+      "network": [
+        "members.easynews.com",
+        "*.easynews.com"
+      ],
+      "secrets": [
+        "password"
+      ]
+    },
+    "protocol": 1,
+    "runtime": {
+      "entry": "src/plugin.ts",
+      "kind": "hosted"
+    },
+    "settings": {
+      "$ref": "settings.schema.json"
+    },
+    "strings": {
+      "en": "i18n/en.json"
+    },
+    "summary": "$t:summary"
+  },
+  "id": "community.easynews-music",
+  "idPrefixes": [
+    "emusic"
+  ],
+  "name": "Easynews Music",
+  "resources": [
+    {
+      "idPrefixes": [
+        "emusic"
+      ],
+      "name": "stream",
+      "types": [
+        "other"
+      ]
+    }
+  ],
+  "types": [
+    "other"
+  ],
+  "version": "0.1.0"
+}
