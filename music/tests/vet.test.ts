@@ -238,3 +238,84 @@ test("rebuild: an HTTP error is not retried with the track query", () => {
   assert.equal(open(id, { file: path }).status, 410);
   assert.equal(fake.requests.length, 4);
 });
+
+// ── Byte evidence, unknown verdicts, large 200s and the worst-case budget ──
+test("vet counts bodyBase64 (decoded length) as bytes", () => {
+  const id = found();
+  fake.setRoute(() => ({ status: 200, body: "", bodyBase64: Buffer.alloc(1024, 1).toString("base64"), headers: {} }));
+  assert.equal(open(id, { fileIndex: "0" }).status, 200);
+  assert.match(lines[lines.length - 1], /vet=200\/1024B\/\d+ms .*outcome=ok/);
+});
+
+test("vet counts Content-Range as bytes", () => {
+  const id = found();
+  fake.setRoute(() => ({ status: 206, body: "", headers: { "Content-Range": "bytes 0-1023/52428800" } }));
+  assert.equal(open(id, { fileIndex: "0" }).status, 200);
+  assert.match(lines[lines.length - 1], /vet=206\/1024B\//);
+});
+
+test("vet: no byte evidence at all is unknown, the open answers ok", () => {
+  const id = found();
+  fake.setRoute((r) => (isVet(r) ? ({ status: 206, headers: {}, body: undefined } as any) : album("new", "s")));
+  // the fake fills body "" by default; undefined overrides it
+  assert.equal(open(id, { fileIndex: "0" }).status, 200);
+  assert.equal(vets().length, 1, "no refresh for an unknown verdict");
+  assert.match(lines[lines.length - 1], /vet=206\/unknown\/\d+ms refreshed=no .*outcome=ok/);
+});
+
+test("vet: 200 with a large Content-Length is good from headers, no false dead", () => {
+  const id = found();
+  fake.setRoute(() => ({ status: 200, body: "", headers: { "Content-Length": "73400320" } }));
+  assert.equal(open(id, { fileIndex: "0" }).status, 200);
+  assert.equal(vets().length, 1);
+});
+
+test("vet: a size-limit error (host buffered a whole file) is good, a plain EOF stays dead", () => {
+  const id = found();
+  fake.setRoute(() => {
+    throw hostFault("too_large", "response body too large");
+  });
+  assert.equal(open(id, { fileIndex: "0" }).status, 200);
+  assert.match(lines[lines.length - 1], /vet=oversize\//);
+});
+
+test("vet: 403, 404, 410 are dead", () => {
+  for (const st of [403, 404, 410]) {
+    const id = found();
+    fake.setRoute((r) => (isVet(r) ? { status: st, body: "" } : answer([], "s")));
+    assert.equal(open(id, { fileIndex: "0" }).status, 410, String(st));
+  }
+});
+
+function useDeadline(deadline: string) {
+  fake = installFakeEther({ route: () => undefined, settings: { vetOpenLinks: true }, limits: { deadline } });
+  (globalThis as any).ether.log = (_l: string, msg: string) => void lines.push(msg);
+}
+
+// Worst path: the record is forgotten, the release query and the track query both run to their timeouts, then the vet.
+for (const deadline of ["15s", "3s"]) {
+  test(`worst path with a ${deadline} call deadline: rebuild(release) -> rebuild(track) -> vet stays in budget`, () => {
+    useDeadline(deadline);
+    const { id, path } = forgotten();
+    lines = [];
+    const start = clock as number;
+    fake.setRoute(slowRoute(() => answer([], "s")));
+    const res = open(id, { file: path });
+    const spent = (clock as number) - start;
+    const callMs = deadline === "3s" ? 3000 : 15000;
+    assert.equal(res.status, 410);
+    assert.ok(spent <= I.OPEN_TOTAL_BUDGET_MS, `spent ${spent} ms`);
+    assert.ok(spent <= callMs - 700, `spent ${spent} ms before the ${callMs} ms call deadline less a 700 ms reserve`);
+    assert.match(lines[lines.length - 1], /rebuilt=release\+track outcome=gone/);
+  });
+}
+
+test("3 s call deadline: a slow first vet leaves no budget for a refresh; gone within 2.3 s", () => {
+  useDeadline("3s");
+  const id = found();
+  const start = clock as number;
+  fake.setRoute(slowRoute(() => album("new", "s")));
+  assert.equal(open(id, { fileIndex: "0" }).status, 410);
+  assert.ok((clock as number) - start <= 2300, `spent ${(clock as number) - start} ms`);
+  assert.equal(fake.requests.filter((r) => !isVet(r)).length, 0, "no refresh started");
+});

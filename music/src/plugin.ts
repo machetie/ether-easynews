@@ -1157,7 +1157,8 @@ function easynewsHeaders(username: string, password: string): Record<string, str
   return { Authorization: authHeader(username, password), "User-Agent": USER_AGENT, Accept: "application/json, */*;q=0.9" };
 }
 
-// Open has about 3 s. A refresh gets min(2300, time left - 400) and is skipped under 800 ms.
+// Open has 3 s (sdk/AGENTS.md, "Per-route call limits": `/ether/open*`; read at run time from ether.runtime.limits().deadline).
+// handleOpen sets openDeadlineAt = min(5 s, deadline - 700 ms reserve). A refresh gets min(2300, time left - 400) and is skipped under 800 ms.
 const OPEN_REFRESH_CAP_MS = 2300;
 const OPEN_REFRESH_MARGIN_MS = 400;
 const OPEN_REFRESH_MIN_MS = 800;
@@ -1383,7 +1384,7 @@ function openInner(req: Request, ctx: OpenCtx) {
     if (vetted) ctx.vet.push("cached");
     if (!vetted) {
       vetted = vetOnce(ctx, file, settings.username, password);
-      if (!vetted && !ctx.refreshed) {
+      if (!vetted && !ctx.refreshed && ctx.rebuilt === "no") {
         // A dead link: one refresh for new sid/sig, then vet again, all inside the open budget.
         const fresh = refreshRelease(id, rec, password, "", file.path);
         ctx.refreshed = true;
@@ -1419,6 +1420,7 @@ function openGone(ctx: OpenCtx, reason: string) {
 // A dead Easynews link otherwise costs Ether its whole 10 s duration probe; a 410 here lets it try the next copy at once.
 const OPEN_VET_TIMEOUT_MS = 2500;
 const OPEN_TOTAL_BUDGET_MS = 5000; // whole open, well under the 12 s call deadline
+const OPEN_CALL_RESERVE_MS = 700; // kept free before the call deadline for answering
 const OPEN_VET_MIN_MS = 600; // not enough budget left: answer unvetted, as before
 const VET_OK_TTL_MS = 60 * 1000;
 const VET_KEY = "vt:ok";
@@ -1458,11 +1460,46 @@ function vetMark(id: string, f: ReleaseFile): void {
   }
 }
 
-// One Range GET (bytes 0-1023). Good = 206, or 200 that is not an HTML page, with at least 1 byte. Records the
-// result in ctx.vet as "status/bytes/ms". When under OPEN_VET_MIN_MS of the open budget is left, no probe is made
-// and the link counts as good (answered unvetted, like before vetting existed), unless an earlier probe of this open failed.
+// Bytes the answer proves, or -1 when it carries no byte evidence either way. Counts body (string/array/typed),
+// bodyBase64 (decoded length), Content-Length and Content-Range (a-b/total). Explicit zero = an empty body field with
+// no bodyBase64, or Content-Length 0.
+function vetByteEvidence(r: { headers?: Record<string, string>; body?: unknown; bodyBase64?: unknown }): number {
+  const body = r.body as { length?: number; byteLength?: number } | string | null | undefined;
+  let n = 0;
+  if (typeof body === "string") n = body.length;
+  else if (body && typeof body === "object") n = Number(body.byteLength ?? body.length ?? 0) || 0;
+  if (n > 0) return n;
+  if (typeof r.bodyBase64 === "string" && r.bodyBase64.length > 0) {
+    const b64 = r.bodyBase64;
+    const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+    const d = Math.floor((b64.length * 3) / 4) - pad;
+    if (d > 0) return d;
+  }
+  const cl = probeHeader(r.headers, "content-length");
+  if (cl !== "" && Number.isFinite(Number(cl))) {
+    if (Number(cl) > 0) return Number(cl);
+  }
+  const cr = /^bytes\s+(\d+)-(\d+)\//i.exec(probeHeader(r.headers, "content-range").trim());
+  if (cr && Number(cr[2]) >= Number(cr[1])) return Number(cr[2]) - Number(cr[1]) + 1;
+  if (cl !== "" && Number(cl) === 0) return 0;
+  const emptyBodyField = body !== undefined && body !== null && n === 0 && typeof r.bodyBase64 !== "string";
+  return emptyBodyField ? 0 : -1;
+}
+
+// Milliseconds left for this open: the smaller of the open's own budget and the call deadline
+// (ether.runtime.limits().deadline, 3 s for /ether/open*) less a safety reserve.
+function openLeftMs(): number {
+  return openDeadlineAt - Date.now();
+}
+
+// One small Range GET (bytes 0-1023). Dead = 403/404/410 or any non-2xx, an error or timeout, or positive evidence of
+// zero bytes, or an HTML page. A 200/206 with no byte evidence is "unknown" and counts as good (logged unknown).
+// A 200 means the server ignored Range: the host fetch API has no max-bytes option, so the body is buffered by the host
+// (capped at 10 MiB, inside the timeout); a large Content-Length therefore counts as good from headers alone, and an
+// oversize/size error counts as good too (headers arrived). Records "status/bytes/ms" in ctx.vet. When under
+// OPEN_VET_MIN_MS of the open budget is left no probe is made and the link counts as good (unvetted), unless an earlier probe failed.
 function vetOnce(ctx: OpenCtx, f: ReleaseFile, username: string, password: string, afterFail = false): boolean {
-  const left = openDeadlineAt - Date.now();
+  const left = openLeftMs();
   if (left < OPEN_VET_MIN_MS) {
     ctx.vet.push("skipped_budget");
     // After a failed probe an unvetted link is a gamble Ether would pay 10 s for: refuse it instead.
@@ -1472,32 +1509,53 @@ function vetOnce(ctx: OpenCtx, f: ReleaseFile, username: string, password: strin
   let status: number | string = "err";
   let bytes = 0;
   let ok = false;
+  let tag = "";
   try {
     const r = ether.http.fetch({
       method: "GET",
       url: buildDownloadUrl(f.target),
       headers: { ...easynewsHeaders(username, password), Range: "bytes=0-1023" },
       timeoutMs: Math.min(OPEN_VET_TIMEOUT_MS, left),
-    }) as { status?: number; headers?: Record<string, string>; body?: unknown } | undefined;
+    }) as { status?: number; headers?: Record<string, string>; body?: unknown; bodyBase64?: unknown } | undefined;
     if (r && typeof r.status === "number") {
       status = r.status;
-      const body = r.body as { length?: number; byteLength?: number } | string | undefined;
-      bytes = typeof body === "string" ? body.length : Number(body?.byteLength ?? body?.length ?? 0) || 0;
-      if (bytes === 0) bytes = Number(probeHeader(r.headers, "content-length")) || 0;
+      const ev = vetByteEvidence(r);
       const ctype = probeHeader(r.headers, "content-type").toLowerCase();
-      ok = (r.status === 206 || r.status === 200) && bytes >= 1 && !ctype.includes("text/html");
+      const good = r.status === 206 || r.status === 200;
+      if (ev < 0) {
+        bytes = 0;
+        ok = good && !ctype.includes("text/html");
+        if (ok) tag = "/unknown";
+      } else {
+        bytes = ev;
+        ok = good && ev >= 1 && !ctype.includes("text/html");
+      }
     }
-  } catch {
+  } catch (e) {
     status = "err";
+    const err = e as { code?: string; message?: string };
+    const m = `${err?.code ?? ""} ${err?.message ?? ""}`.toLowerCase();
+    if (/too_large|too large|size limit|exceed|oversize/.test(m)) {
+      ok = true;
+      status = "oversize";
+    }
   }
-  ctx.vet.push(`${status}/${bytes}B/${Date.now() - t0}ms`);
+  ctx.vet.push(ok && tag ? `${status}/unknown/${Date.now() - t0}ms` : `${status}/${bytes}B/${Date.now() - t0}ms`);
   return ok;
 }
 
 // No network call for a fresh target unless vetOpenLinks is on (default): then one small Range GET, see vetOnce.
 function handleOpen(req: Request) {
   const t0 = Date.now();
-  openDeadlineAt = t0 + OPEN_TOTAL_BUDGET_MS;
+  // The route's real deadline is 3 s for /ether/open* (sdk/AGENTS.md "Per-route call limits"): the open's budget is the
+  // smaller of its own 5 s and what the call deadline leaves after a safety reserve.
+  let callDl = 3000;
+  try {
+    callDl = parseDurationMs(ether.runtime.limits()?.deadline, 3000);
+  } catch {
+    // Keep the default.
+  }
+  openDeadlineAt = Math.min(t0 + OPEN_TOTAL_BUDGET_MS, callStartedAt + callDl - OPEN_CALL_RESERVE_MS);
   const ctx: OpenCtx = { file: "", vet: [], refreshed: false, rebuilt: "no", reason: "" };
   let res: { status: number };
   try {
