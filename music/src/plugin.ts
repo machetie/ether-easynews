@@ -501,83 +501,132 @@ function readRelease(id: string): StoredRelease | null {
 
 // One small order index per record prefix ("ix:r", "ix:ms"): the keys oldest first, so eviction needs no
 // listing and no record reads. Order is a counter kept in the index, so it is strictly increasing even when
-// many records are written in one millisecond. If the index is missing or unreadable it is rebuilt once from
-// kv.list (ordering by each record's `at`, then key).
-type OrderIndex = { name: string; next: number; keys: string[]; dirty: boolean };
+// many records are written in one millisecond.
+// The index is a superset of the records: callers write the index entries BEFORE the records, so a crash,
+// a failed save or an overlapping search can leave an entry without a record (harmless: eviction deletes a
+// missing key and moves on) but not the other way round for long. kv.list reconciles it: when the index is
+// missing, and once every RECONCILE_EVERY loads (the count lives in the index record). Unindexed keys are
+// added with the oldest order, so they go first; entries whose key is gone are dropped.
+const RECONCILE_EVERY = 50;
+type OrderIndex = { name: string; next: number; keys: string[]; loads: number; dirty: boolean };
+
+function reconcileIndex(ix: OrderIndex, rebuildOrder: boolean): void {
+  const prefix = ix.name + ":";
+  let listed: string[];
+  try {
+    const l = ether.kv.list(prefix);
+    if (!Array.isArray(l)) return;
+    listed = l.filter((k) => typeof k === "string" && k.startsWith(prefix));
+  } catch {
+    return;
+  }
+  const live = new Set(listed);
+  const known = new Set(ix.keys);
+  let lost = listed.filter((k) => !known.has(k));
+  if (rebuildOrder || lost.length > 1) {
+    // Order unindexed records by their own `at`, then key.
+    const aged = lost.map((k) => {
+      let t = 0;
+      try {
+        t = Number((JSON.parse(ether.kv.get(k) || "{}") as { at?: number }).at) || 0;
+      } catch {
+        t = 0;
+      }
+      return { k, t };
+    });
+    aged.sort((x, y) => x.t - y.t || (x.k < y.k ? -1 : 1));
+    lost = aged.map((x) => x.k);
+  }
+  ix.keys = [...lost, ...ix.keys.filter((k) => live.has(k))];
+  ix.next = Math.max(ix.next, ix.keys.length + 1);
+  ix.dirty = true;
+}
 
 function loadIndex(name: string): OrderIndex {
-  const prefix = name + ":";
   try {
     const raw = ether.kv.get("ix:" + name);
     if (raw) {
-      const d = JSON.parse(raw) as { next?: number; keys?: unknown };
+      const d = JSON.parse(raw) as { next?: number; keys?: unknown; loads?: number };
       if (d && typeof d.next === "number" && Array.isArray(d.keys) && d.keys.every((k) => typeof k === "string")) {
-        return { name, next: d.next, keys: d.keys as string[], dirty: false };
+        const ix: OrderIndex = { name, next: d.next, keys: d.keys as string[], loads: (Number(d.loads) || 0) + 1, dirty: true };
+        if (ix.loads >= RECONCILE_EVERY) {
+          ix.loads = 0;
+          reconcileIndex(ix, false);
+        }
+        return ix;
       }
     }
   } catch {
     // Rebuild below.
   }
-  let keys: string[] = [];
-  try {
-    const listed = ether.kv.list(prefix);
-    keys = Array.isArray(listed) ? listed.filter((k) => typeof k === "string" && k.startsWith(prefix)) : [];
-  } catch {
-    keys = [];
-  }
-  const aged = keys.map((k) => {
-    let t = 0;
-    try {
-      t = Number((JSON.parse(ether.kv.get(k) || "{}") as { at?: number }).at) || 0;
-    } catch {
-      t = 0;
-    }
-    return { k, t };
-  });
-  aged.sort((x, y) => x.t - y.t || (x.k < y.k ? -1 : 1));
-  return { name, next: aged.length + 1, keys: aged.map((x) => x.k), dirty: true };
+  const ix: OrderIndex = { name, next: 1, keys: [], loads: 0, dirty: true };
+  reconcileIndex(ix, true);
+  return ix;
 }
 
-// Marks `key` as the newest record and deletes the oldest ones beyond `cap`.
+// Marks `key` as the newest record and deletes the oldest ones beyond `cap`. A key leaves the index only
+// after its delete did not throw; one that cannot be deleted stays indexed and is tried again next time.
 function touchIndex(ix: OrderIndex, key: string, cap: number): void {
   const at = ix.keys.indexOf(key);
   if (at >= 0) ix.keys.splice(at, 1);
   ix.keys.push(key);
   ix.next++;
   ix.dirty = true;
-  while (ix.keys.length > cap) {
-    const old = ix.keys.shift() as string;
-    try {
-      ether.kv.delete(old);
-    } catch {
-      // Ignore.
+  let excess = ix.keys.length - cap;
+  if (excess <= 0) return;
+  const kept: string[] = [];
+  for (const old of ix.keys) {
+    if (excess > 0 && old !== key) {
+      try {
+        ether.kv.delete(old);
+        excess--;
+        continue;
+      } catch {
+        // Stays indexed; the next oldest goes instead.
+      }
     }
+    kept.push(old);
   }
+  ix.keys = kept;
 }
 
 function saveIndex(ix: OrderIndex): void {
   if (!ix.dirty) return;
   try {
-    ether.kv.put("ix:" + ix.name, JSON.stringify({ next: ix.next, keys: ix.keys }));
+    ether.kv.put("ix:" + ix.name, JSON.stringify({ next: ix.next, keys: ix.keys, loads: ix.loads }));
     ix.dirty = false;
   } catch {
-    // Non-fatal: the next load rebuilds it.
+    // Non-fatal: the next reconcile finds the records again.
   }
 }
 
-// Writes the merged record and keeps at most MAX_RELEASE_ENTRIES records, dropping the oldest written.
-// Pass `ix` to share one loaded index over several writes (the caller saves it); without it the index is
-// loaded and saved here (one read, one write and the deletes).
-function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at, ix?: OrderIndex): StoredRelease {
+// Merges the incoming files into the stored record and marks it newest in the index (evicting the oldest);
+// the caller saves the index and THEN writes the record with putRelease.
+function planRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number, ix: OrderIndex): StoredRelease {
   const merged = mergeRelease(readRelease(id), incoming, at, targetsAt);
   try {
-    const own = ix ?? loadIndex("r");
-    touchIndex(own, "r:" + id, MAX_RELEASE_ENTRIES);
-    ether.kv.put("r:" + id, JSON.stringify(merged));
-    if (!ix) saveIndex(own);
+    touchIndex(ix, "r:" + id, MAX_RELEASE_ENTRIES);
   } catch {
     // Non-fatal.
   }
+  return merged;
+}
+
+function putRelease(id: string, rec: StoredRelease): void {
+  try {
+    ether.kv.put("r:" + id, JSON.stringify(rec));
+  } catch {
+    // Non-fatal.
+  }
+}
+
+// Writes the merged record and keeps at most MAX_RELEASE_ENTRIES records, dropping the oldest written
+// (one index read, one index write, the record write and the deletes).
+function storeRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at): StoredRelease {
+  const ix = loadIndex("r");
+  const merged = planRelease(id, incoming, at, targetsAt, ix);
+  saveIndex(ix);
+  putRelease(id, merged);
   return merged;
 }
 
@@ -757,24 +806,28 @@ function groupIntoReleases(rows: MusicRow[], query: string, allowPassworded = fa
     if (!name) continue;
     const nameShare = wordShare(name, qwords);
 
-    // Song search on a compilation: the name does not match but file names do. Offer the matching files
-    // alone, one small release each, never the whole set.
+    // Name holds under 60 % of the query words. Name plus file names must still hold enough of them.
     if (nameShare < 0.6) {
-      const doneHash = new Set<string>();
-      let any = false;
-      for (const r of ordered) {
-        const stem = fileStem(r.fn, qwords);
-        if (!stem || !isUsableName(stem) || doneHash.has(r.hash)) continue;
-        const have = new Set(foldWords(stem));
-        let n = 0;
-        for (const w of qwords) if (have.has(w)) n++;
-        if (n < 2 || n / qwords.length < 0.6) continue;
-        doneHash.add(r.hash);
-        any = true;
-        const files: ReleaseFile[] = [{ path: `${stem.slice(0, 150)}/${r.fn}${r.ext}`, size: r.size, target: r.target }];
-        ranked.push({ key: `${key}|f|${r.hash}`, name: stem.slice(0, 150), poster: r.poster, files, share: n / qwords.length, total: r.size, tier: 2 });
+      const nameHas = foldWords(name).some((w) => qwords.includes(w));
+      if (nameHas) {
+        // The artist's album ("Radiohead - OK Computer" for "Radiohead Karma Police"): offer the whole set under
+        // its own name and id; Music finds the track by title inside the album. Handled below as tier 1.
+      } else {
+        // A compilation: offer each matching file alone, one small release each, never the whole set.
+        const doneHash = new Set<string>();
+        for (const r of ordered) {
+          const stem = fileStem(r.fn, qwords);
+          if (!stem || !isUsableName(stem) || doneHash.has(r.hash)) continue;
+          const hv = new Set(foldWords(stem));
+          let n = 0;
+          for (const w of qwords) if (hv.has(w)) n++;
+          if (n < 2 || n / qwords.length < 0.6) continue;
+          doneHash.add(r.hash);
+          const files: ReleaseFile[] = [{ path: `${stem.slice(0, 150)}/${r.fn}${r.ext}`, size: r.size, target: r.target }];
+          ranked.push({ key: `${key}|f|${r.hash}`, name: stem.slice(0, 150), poster: r.poster, files, share: n / qwords.length, total: r.size, tier: 2 });
+        }
+        continue;
       }
-      if (any) continue;
     }
 
     const have = new Set([...foldWords(name), ...ordered.flatMap((r) => foldWords(r.fn))]);
@@ -846,8 +899,8 @@ function writeSearchCache(key: string, releases: GroupedRelease[], at: number): 
   try {
     const ix = loadIndex("ms");
     touchIndex(ix, key, SEARCH_CACHE_ENTRIES);
-    ether.kv.put(key, JSON.stringify({ at, releases: releases.slice(0, MAX_CACHED_RELEASES) }));
     saveIndex(ix);
+    ether.kv.put(key, JSON.stringify({ at, releases: releases.slice(0, MAX_CACHED_RELEASES) }));
   } catch {
     // Non-fatal.
   }
@@ -1015,11 +1068,15 @@ function handleSearch(req: Request) {
   }
 
   const now = Date.now();
-  // One index read and one write for the whole answer.
+  // One index read and one write for the whole answer, saved BEFORE the records are written.
   const ix = loadIndex("r");
-  const streams = grouped.slice(0, settings.maxReleases).map((g) => {
+  const planned = grouped.slice(0, settings.maxReleases).map((g) => {
     const id = releaseId(g.key);
-    const rec = storeRelease(id, g, now, targetsAt, ix);
+    return { id, rec: planRelease(id, g, now, targetsAt, ix) };
+  });
+  saveIndex(ix);
+  const streams = planned.map(({ id, rec }) => {
+    putRelease(id, rec);
     // What /ether/files will list: the merged record, not only this search's rows.
     const size = rec.files.reduce((sum, f) => sum + f.size, 0);
     return {
@@ -1028,7 +1085,6 @@ function handleSearch(req: Request) {
       ether: { lazy: true, id, releaseName: rec.name, ...(size > 0 ? { size } : {}) },
     };
   });
-  saveIndex(ix);
   return { status: 200, body: { streams } };
 }
 

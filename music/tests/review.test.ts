@@ -218,12 +218,21 @@ test("song search: a compilation whose name does not match offers only the match
   assert.notEqual(I.releaseId(top.key), I.releaseId("top2000.par2"));
   // One release per distinct matching file.
   assert.equal(all.filter((g: any) => g.key.startsWith("two.par2|f|")).length, 2);
-  // File with no artist in its name: still 2 of 3 words.
-  assert.ok(all.some((g: any) => g.key.startsWith("best.par2|f|") && g.name === "Karma Police"));
-  // Sets whose name matches keep today's behaviour and rank before every file release.
+  // The artist's album ("Radiohead - The Best Of (2CD)"): the whole set under its own name and id.
+  const best = all.find((g: any) => g.key === "best.par2");
+  assert.equal(best.name, "Radiohead - The Best Of (2CD) [FLAC]");
+  assert.equal(best.files.length, 2);
+  assert.ok(!all.some((g: any) => g.key.startsWith("best.par2|f|")));
+  // Rank: name matched (>= 60 %), then whole sets, then per-file releases.
   const iSingle = all.findIndex((g: any) => g.key === "single.par2");
-  assert.ok(iSingle >= 0);
-  for (let i = 0; i < all.length; i++) if (all[i].key.includes("|f|")) assert.ok(i > iSingle);
+  const iBest = all.findIndex((g: any) => g.key === "best.par2");
+  assert.ok(iSingle >= 0 && iSingle < iBest);
+  for (let i = 0; i < all.length; i++) if (all[i].key.includes("|f|")) assert.ok(i > iBest);
+});
+
+test("song search: a compilation whose files do not hold 60 % of the query words is dropped", () => {
+  const rows = [row("c.par2", 'Top 2000 2011 MP3 yEnc (1/9) (0204 - Radiohead - Creep.mp3)', "0204 - Radiohead - Creep"), row("c.par2", 'Top 2000 2011 MP3 yEnc (1/9) (0205 - Radiohead - Airbag.mp3)', "0205 - Radiohead - Airbag")];
+  assert.deepEqual(I.groupIntoReleases(rowsFor(rows), SONG_Q), []);
 });
 
 test("song search: the file release is opened through search, files and open", () => {
@@ -324,4 +333,97 @@ test("secrets: the password and the Authorization value reach no KV value, log c
     assert.ok(!h.includes(password), "password");
     assert.ok(!h.includes(b64) && !h.includes(auth), "authorization");
   }
+});
+
+// ── Index drift ──
+test("index: a record written without an index entry is evicted first after the reconcile", () => {
+  clock = 5000;
+  for (let i = 0; i < 10; i++) I.storeRelease(`emc${i}`, { name: "A - B", files: [rf(1)] }, 1000 + i);
+  // A stray record the index does not know (a failed index save), older than all of them.
+  fake.kv.set("r:emstray", JSON.stringify({ name: "A - B", files: [], at: 1 }));
+  const ixRec = JSON.parse(fake.kv.get("ix:r") as string);
+  ixRec.loads = 49;
+  fake.kv.set("ix:r", JSON.stringify(ixRec));
+  const ix = I.loadIndex("r"); // the 50th load lists the prefix
+  assert.equal(ix.keys[0], "r:emstray");
+  assert.equal(ix.keys.length, 11);
+  I.touchIndex(ix, "r:emnew", 11);
+  assert.ok(!fake.kv.has("r:emstray"), "the stray record went first");
+});
+
+test("index: the reconcile also drops entries whose record is gone and counts loads in the index record", () => {
+  I.storeRelease("ema", { name: "A - B", files: [rf(1)] }, 1);
+  I.storeRelease("emb", { name: "A - B", files: [rf(1)] }, 2);
+  fake.kv.delete("r:ema");
+  assert.equal(JSON.parse(fake.kv.get("ix:r") as string).loads, 1);
+  const ixRec = JSON.parse(fake.kv.get("ix:r") as string);
+  ixRec.loads = 49;
+  fake.kv.set("ix:r", JSON.stringify(ixRec));
+  assert.deepEqual(I.loadIndex("r").keys, ["r:emb"]);
+});
+
+test("index: the index is written before the records", () => {
+  const order: string[] = [];
+  const kv = (globalThis as any).ether.kv;
+  const put = kv.put;
+  kv.put = (k: string, v: string) => (order.push(k), put(k, v));
+  I.storeRelease("emq", { name: "A - B", files: [rf(1)] }, 1);
+  assert.deepEqual(order, ["ix:r", "r:emq"]);
+});
+
+test("index: a save that throws once does not lose later eviction", () => {
+  clock = 5000;
+  const kv = (globalThis as any).ether.kv;
+  const put = kv.put;
+  let failed = false;
+  kv.put = (k: string, v: string) => {
+    if (k === "ix:r" && !failed) {
+      failed = true;
+      throw new Error("quota");
+    }
+    return put(k, v);
+  };
+  for (let i = 0; i < I.MAX_RELEASE_ENTRIES + 20; i++) I.storeRelease(`emc${i}`, { name: "A - B", files: [rf(1)] }, 1000 + i);
+  assert.ok(failed);
+  // The record whose index save failed is picked up by the reconcile; the cap holds after it.
+  const ixRec = JSON.parse(fake.kv.get("ix:r") as string);
+  ixRec.loads = 49;
+  fake.kv.set("ix:r", JSON.stringify(ixRec));
+  I.storeRelease("emlast", { name: "A - B", files: [rf(1)] }, 9999);
+  assert.equal(Array.from(fake.kv.keys()).filter((k) => k.startsWith("r:")).length, I.MAX_RELEASE_ENTRIES);
+  assert.ok(fake.kv.has("r:emlast"));
+});
+
+test("index: a delete that throws keeps the key indexed", () => {
+  const ix = { name: "r", next: 4, keys: ["r:a", "r:b", "r:c"], loads: 0, dirty: false };
+  for (const k of ix.keys) fake.kv.set(k, "{}");
+  const kv = (globalThis as any).ether.kv;
+  const del = kv.delete;
+  kv.delete = (k: string) => {
+    if (k === "r:a") throw new Error("busy");
+    return del(k);
+  };
+  I.touchIndex(ix, "r:d", 3);
+  assert.ok(ix.keys.includes("r:a"), "still indexed");
+  assert.ok(!ix.keys.includes("r:b"), "the next oldest went instead");
+  assert.ok(fake.kv.has("r:a") && !fake.kv.has("r:b"));
+});
+
+test("index: overlapping searches end with every record indexed after the next reconcile", () => {
+  clock = 5000;
+  const mk = (p: string, n: number) => Array.from({ length: n }, (_, i) => `${p}${i}`);
+  // Search A and B both load the same index; B saves, then A saves its stale copy over it.
+  const a = I.loadIndex("r");
+  const b = I.loadIndex("r");
+  for (const id of mk("ema", 5)) { I.touchIndex(a, "r:" + id, 300); fake.kv.set("r:" + id, "{}"); }
+  I.saveIndex(a);
+  for (const id of mk("emb", 5)) { I.touchIndex(b, "r:" + id, 300); fake.kv.set("r:" + id, "{}"); }
+  I.saveIndex(b); // overwrites A's entries
+  const rec = JSON.parse(fake.kv.get("ix:r") as string);
+  assert.equal(rec.keys.length, 5);
+  rec.loads = 49;
+  fake.kv.set("ix:r", JSON.stringify(rec));
+  const after = I.loadIndex("r");
+  assert.equal(after.keys.length, 10);
+  for (const id of [...mk("ema", 5), ...mk("emb", 5)]) assert.ok(after.keys.includes("r:" + id));
 });
