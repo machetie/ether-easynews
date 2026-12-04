@@ -40,7 +40,7 @@ let releaseCap = MAX_RELEASE_ENTRIES;
 // Ether keeps at most 2000 files of a listing.
 const MAX_RELEASE_FILES = 2000;
 const SEARCH_ROUTE_CAP_MS = 10000;
-// Stored sid/sig targets older than this are not served: Open answers 502 source_unavailable so Ether moves
+// Stored sid/sig targets older than this are not served: Open answers 410 gone so Ether moves
 // to another source. Easynews's real sid/sig lifetime is not known; this is a guess, not a measured limit.
 const TARGET_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 
@@ -443,7 +443,8 @@ function normalizeSettings(raw: Record<string, unknown>): MusicSettings {
 // `at` is when the target (sid/sig) came from a real Easynews answer.
 type ReleaseFile = { path: string; size: number; target: OpenTarget; at?: number };
 // `at` is when the record was last written; `targetsAt` when its targets were last refreshed by a real answer.
-type StoredRelease = { name: string; files: ReleaseFile[]; at: number; targetsAt?: number };
+// `q` is the latest search query that found the release; Open uses it to refresh stale targets.
+type StoredRelease = { name: string; files: ReleaseFile[]; at: number; targetsAt?: number; q?: string };
 // What groupIntoReleases returns: one Easynews set, files in play order.
 // `key` is the Easynews set id (or the poster + subject stem fallback); the release id comes from it.
 type GroupedRelease = { key: string; name: string; poster: string; files: ReleaseFile[] };
@@ -466,7 +467,7 @@ function releaseId(key: string): string {
 // target and size; files not seen before are appended. Matching is by exact path.
 // `targetsAt` is when the incoming targets came from a real Easynews answer (a search-cache hit passes the
 // cache entry's time, not now): a stored file only takes the incoming target when that is not older than its own.
-function mergeRelease(existing: StoredRelease | null, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at): StoredRelease {
+function mergeRelease(existing: StoredRelease | null, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number = at, q?: string): StoredRelease {
   const files: ReleaseFile[] = existing ? existing.files.map((f) => ({ ...f })) : [];
   const pos = new Map<string, number>();
   files.forEach((f, i) => pos.set(f.path, i));
@@ -490,7 +491,8 @@ function mergeRelease(existing: StoredRelease | null, incoming: { name: string; 
     }
   }
   const prev = existing?.targetsAt ?? 0;
-  return { name: existing?.name || incoming.name, files, at, targetsAt: touched ? Math.max(prev, targetsAt) : prev };
+  const keepQ = q || existing?.q;
+  return { name: existing?.name || incoming.name, files, at, targetsAt: touched ? Math.max(prev, targetsAt) : prev, ...(keepQ ? { q: keepQ } : {}) };
 }
 
 function readRelease(id: string): StoredRelease | null {
@@ -608,8 +610,8 @@ function saveIndex(ix: OrderIndex): void {
 
 // Merges the incoming files into the stored record and marks it newest in the index (evicting the oldest);
 // the caller saves the index and THEN writes the record with putRelease.
-function planRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number, ix: OrderIndex): StoredRelease {
-  const merged = mergeRelease(readRelease(id), incoming, at, targetsAt);
+function planRelease(id: string, incoming: { name: string; files: ReleaseFile[] }, at: number, targetsAt: number, ix: OrderIndex, q?: string): StoredRelease {
+  const merged = mergeRelease(readRelease(id), incoming, at, targetsAt, q);
   try {
     touchIndex(ix, "r:" + id, releaseCap);
   } catch {
@@ -1111,7 +1113,7 @@ function handleSearch(req: Request) {
   const ix = loadIndex("r");
   const planned = grouped.slice(0, settings.maxReleases).map((g) => {
     const id = releaseId(g.key);
-    return { id, rec: planRelease(id, g, now, targetsAt, ix) };
+    return { id, rec: planRelease(id, g, now, targetsAt, ix, query) };
   });
   saveIndex(ix);
   const streams = planned.map(({ id, rec }) => {
@@ -1145,10 +1147,35 @@ const OPEN_REFRESH_CAP_MS = 2300;
 const OPEN_REFRESH_MARGIN_MS = 400;
 const OPEN_REFRESH_MIN_MS = 800;
 
-// One Easynews search (page 1, audio, relevance) for the stored release name, to renew the stale or
-// incomplete targets of record `id`. Returns the merged and stored record, or null on any failure.
-// Reads and writes no search cache.
+const FORMAT_TOKEN = /^(flac|mp3|aac|alac|wav|\d+bit|\d+-bit|\d+khz|vinyl|web|cd|cd\d+|lossless|remaster|remastered|deluxe|edition|hi-res|hires|-)$/i;
+
+// A search query from a release name built out of paths: bracket groups, bare numbers and format or
+// quality words are removed ("Fleetwood Mac - 1977 - Rumours [24bit 96kHz Vinyl FLAC]" -> "Fleetwood Mac Rumours").
+// An empty result falls back to the name itself.
+function cleanReleaseQuery(name: string): string {
+  const words = name
+    .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
+    .split(/\s+/)
+    .filter((w) => w && !/^\d+$/.test(w) && !FORMAT_TOKEN.test(w));
+  return words.join(" ").trim() || name;
+}
+
+function logRefresh(fields: Record<string, unknown>): void {
+  try {
+    if (typeof ether.log === "function") ether.log("info", "refresh " + fields.outcome, fields);
+  } catch {
+    // Logging never affects the answer.
+  }
+}
+
+// Searches Easynews (pages 1-4, audio, relevance, one parallel fetchMany) for the query that found the release
+// (stored `q`, else a cleaned name) to renew the stale or incomplete targets of record `id`. Returns the merged
+// and stored record, or null on any failure. Reads and writes no search cache.
 function refreshRelease(id: string, rec: StoredRelease, password: string): StoredRelease | null {
+  const t0 = Date.now();
+  const query = rec.q || cleanReleaseQuery(rec.name);
+  let outcome = "error";
+  let status: number | undefined;
   try {
     let dl = 3000;
     try {
@@ -1157,24 +1184,51 @@ function refreshRelease(id: string, rec: StoredRelease, password: string): Store
       // Keep the default.
     }
     const timeoutMs = Math.min(OPEN_REFRESH_CAP_MS, dl - (Date.now() - callStartedAt) - OPEN_REFRESH_MARGIN_MS);
-    if (!(timeoutMs >= OPEN_REFRESH_MIN_MS)) return null;
+    if (!(timeoutMs >= OPEN_REFRESH_MIN_MS)) {
+      outcome = "skipped_budget";
+      return null;
+    }
     const settings = readSettings();
-    const resp = ether.http.fetch({
-      method: "GET",
-      url: buildSearchUrl(rec.name, { advancedSearch: false, sortOrder: "relevance" }, SEARCH_PAGE_SIZE, "AUDIO", 1),
-      headers: easynewsHeaders(settings.username, password),
-      timeoutMs,
-    });
-    if (resp.status < 200 || resp.status >= 300) return null;
-    const rows = payloadRows(parseEasynewsJson(resp.body || ""));
-    const group = groupIntoReleases(rows, rec.name, settings.allowPassworded).find((g) => releaseId(g.key) === id);
-    if (!group) return null;
+    const headers = easynewsHeaders(settings.username, password);
+    const searchOpts = { advancedSearch: false, sortOrder: "relevance" };
+    const reqs = [];
+    for (let p = 1; p <= SEARCH_MAX_PAGES; p++) {
+      reqs.push({ method: "GET", url: buildSearchUrl(query, searchOpts, SEARCH_PAGE_SIZE, "AUDIO", p), headers, timeoutMs });
+    }
+    const batch = ether.http.fetchMany(reqs, { concurrency: 4 }) as Array<FetchManyEntry | undefined>;
+    let rows: MusicRow[] = [];
+    let answered = 0;
+    for (const entry of batch) {
+      const resp = fanoutResponse(entry);
+      if (!resp) continue;
+      if (status === undefined || resp.status >= 200 && resp.status < 300 && !(status >= 200 && status < 300)) status = resp.status;
+      if (resp.status >= 200 && resp.status < 300 && resp.body) {
+        try {
+          rows = rows.concat(payloadRows(parseEasynewsJson(resp.body)));
+          answered++;
+        } catch {
+          // Ignore a malformed page.
+        }
+      }
+    }
+    if (answered === 0) {
+      outcome = status !== undefined && (status < 200 || status >= 300) ? "http_" + status : "error";
+      return null;
+    }
+    const group = groupIntoReleases(rows, query, settings.allowPassworded).find((g) => releaseId(g.key) === id);
+    if (!group) {
+      outcome = "no_group";
+      return null;
+    }
     const now = Date.now();
-    const merged = mergeRelease(rec, group, now, now);
+    const merged = mergeRelease(rec, group, now, now, query);
     putRelease(id, merged);
+    outcome = "ok";
     return merged;
   } catch {
     return null;
+  } finally {
+    logRefresh({ id, query, outcome, ms: Date.now() - t0, ...(status !== undefined ? { status } : {}) });
   }
 }
 
@@ -1215,18 +1269,20 @@ function handleOpen(req: Request) {
   const usable = (f: ReleaseFile, r: StoredRelease) =>
     !!f.target.sid && !!f.target.sig && Date.now() - (f.at ?? r.targetsAt ?? 0) <= TARGET_MAX_AGE_MS;
   if (!usable(file, rec)) {
-    // One refresh from Easynews before giving up; any failure keeps the 502 below.
+    // One refresh from Easynews before giving up; any failure keeps the 410 below.
     const fresh = refreshRelease(id, rec, password);
     const again = fresh ? fresh.files.find((f) => f.path === file.path) : undefined;
+    if (fresh && !again) logRefresh({ id, outcome: "no_file", query: fresh.q || rec.q });
     if (fresh && again && usable(again, fresh)) {
       rec = fresh;
       file = again;
     }
   }
   if (!usable(file, rec)) {
+    // 410: this release can no longer be served (a 404/410 from open means "gone"; 502 stays transient).
     return {
-      status: 502,
-      body: { error: { code: "source_unavailable", message: "The stored download link is too old or incomplete; search again." } },
+      status: 410,
+      body: { error: { code: "gone", message: "The stored download link is too old or incomplete; search again." } },
     };
   }
 
@@ -1270,6 +1326,7 @@ export const _internals = {
   normaliseReleaseName,
   releaseId,
   mergeRelease,
+  cleanReleaseQuery,
   readRelease,
   storeRelease,
   groupIntoReleases,

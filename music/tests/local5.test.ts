@@ -121,7 +121,7 @@ test("open refresh: a stale target is renewed from one search and answered", () 
   const n = fake.requests.length;
   const res = open(id, { fileIndex: "0" });
   assert.equal(res.status, 200);
-  assert.equal(fake.requests.length, n + 1);
+  assert.equal(fake.requests.length, n + 4);
   assert.match(res.body.url, /sid-new/);
   assert.match(res.body.url, /new1/);
   const rec = JSON.parse(fake.kv.get("r:" + id) as string);
@@ -131,20 +131,20 @@ test("open refresh: a stale target is renewed from one search and answered", () 
   assert.ok(fake.requests[n].url.includes("fty%5B%5D=AUDIO") || fake.requests[n].url.includes("fty[]=AUDIO"));
   // Now fresh: no further HTTP call.
   assert.equal(open(id, { fileIndex: "1" }).status, 200);
-  assert.equal(fake.requests.length, n + 1);
+  assert.equal(fake.requests.length, n + 4);
 });
 
-test("open refresh: the set missing from the answer keeps the 502", () => {
+test("open refresh: the set missing from the answer keeps the 410", () => {
   const id = staleAlbum();
   fake.setRoute(() => answer([], "sid-new"));
   const n = fake.requests.length;
   const res = open(id, { fileIndex: "0" });
-  assert.equal(res.status, 502);
-  assert.equal(res.body.error.code, "source_unavailable");
-  assert.equal(fake.requests.length, n + 1);
+  assert.equal(res.status, 410);
+  assert.equal(res.body.error.code, "gone");
+  assert.equal(fake.requests.length, n + 4);
 });
 
-test("open refresh: HTTP 500, a throwing fetch and 401 keep the 502", () => {
+test("open refresh: HTTP 500, a throwing fetch and 401 keep the 410", () => {
   const id = staleAlbum();
   for (const route of [
     () => ({ status: 500, body: "" }),
@@ -155,8 +155,8 @@ test("open refresh: HTTP 500, a throwing fetch and 401 keep the 502", () => {
   ]) {
     fake.setRoute(route);
     const res = open(id, { fileIndex: "0" });
-    assert.equal(res.status, 502);
-    assert.equal(res.body.error.code, "source_unavailable");
+    assert.equal(res.status, 410);
+    assert.equal(res.body.error.code, "gone");
   }
 });
 
@@ -176,7 +176,7 @@ test("open refresh: under 800 ms left in the deadline makes no HTTP call", () =>
   fake.setRoute(() => album("new", "sid-new"));
   const n = fake.requests.length;
   const res = open(id, { fileIndex: "0" });
-  assert.equal(res.status, 502);
+  assert.equal(res.status, 410);
   assert.equal(fake.requests.length, n);
 });
 
@@ -184,3 +184,80 @@ test("open refresh: under 800 ms left in the deadline makes no HTTP call", () =>
 function installFakeEtherKeep(limits: Record<string, unknown>) {
   (globalThis as any).ether.runtime = { limits: () => limits };
 }
+
+// ── local.6: stored query, cleaned name, pages 1-4, log line ──
+
+const urlQuery = (u: string) => decodeURIComponent((/[?&]gps=([^&]*)/.exec(u)?.[1] || "").replace(/\+/g, " "));
+const pageOf = (u: string) => Number(/[?&]pno=(\d+)/.exec(u)?.[1] || "1");
+
+test("cleaner: bracket groups, numbers and format words go", () => {
+  assert.equal(I.cleanReleaseQuery("Fleetwood Mac - 1977 - Rumours [24bit 96kHz Vinyl FLAC]"), "Fleetwood Mac Rumours");
+  assert.equal(I.cleanReleaseQuery("Alpha Beta (Deluxe Edition) - 2011 {WEB} FLAC"), "Alpha Beta");
+  assert.equal(I.cleanReleaseQuery("1977"), "1977");
+});
+
+test("q: search stores the query; a merge keeps it when none is given", () => {
+  clock = T0;
+  fake.setRoute(() => album("old", "sid-old"));
+  const id = search("Alpha Beta").body.streams[0].ether.id;
+  assert.equal(JSON.parse(fake.kv.get("r:" + id) as string).q, "Alpha Beta");
+  const rec = JSON.parse(fake.kv.get("r:" + id) as string);
+  assert.equal(I.mergeRelease(rec, { name: rec.name, files: [] }, 5).q, "Alpha Beta");
+  assert.equal(I.mergeRelease(rec, { name: rec.name, files: [] }, 5, 5, "Other").q, "Other");
+});
+
+test("open refresh: uses the stored q, else the cleaned name", () => {
+  const id = staleAlbum();
+  const queries: string[] = [];
+  fake.setRoute((r) => {
+    queries.push(urlQuery(r.url));
+    return album("new", "sid-new");
+  });
+  assert.equal(open(id, { fileIndex: "0" }).status, 200);
+  assert.ok(queries.length === 4 && queries.every((x) => x === "Alpha Beta"), JSON.stringify(queries));
+
+  // Without q the cleaned name is searched.
+  fake.reset();
+  const id2 = staleAlbum();
+  fake.setRoute((r) => {
+    queries.push(urlQuery(r.url));
+    return album("new", "sid-new");
+  });
+  const rec = JSON.parse(fake.kv.get("r:" + id2) as string);
+  delete rec.q;
+  rec.name = rec.name + " [FLAC 24bit]";
+  fake.kv.set("r:" + id2, JSON.stringify(rec));
+  queries.length = 0;
+  open(id2, { fileIndex: "0" });
+  assert.ok(queries.length === 4 && queries.every((x) => x === I.cleanReleaseQuery(rec.name)), JSON.stringify(queries));
+  assert.ok(!queries[0].includes("["));
+});
+
+test("open refresh: a set found only on page 3 is refreshed", () => {
+  const id = staleAlbum();
+  fake.setRoute((r) => (pageOf(r.url) === 3 ? album("p3", "sid-p3") : answer([], "sid-x")));
+  const res = open(id, { fileIndex: "0" });
+  assert.equal(res.status, 200);
+  assert.match(res.body.url, /sid-p3/);
+});
+
+test("open refresh: writes a log line when ether.log exists, and a throwing log changes nothing", () => {
+  const id = staleAlbum();
+  const lines: any[] = [];
+  (globalThis as any).ether.log = (level: string, msg: string, f: any) => void lines.push({ level, msg, f });
+  fake.setRoute(() => album("new", "sid-new"));
+  assert.equal(open(id, { fileIndex: "0" }).status, 200);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].level, "info");
+  assert.match(lines[0].msg, /^refresh ok/);
+  assert.equal(lines[0].f.outcome, "ok");
+  assert.equal(lines[0].f.id, id);
+  assert.equal(lines[0].f.query, "Alpha Beta");
+  const id2 = staleAlbum();
+  (globalThis as any).ether.log = () => {
+    throw new Error("log down");
+  };
+  fake.setRoute(() => album("new2", "sid-new2"));
+  assert.equal(open(id2, { fileIndex: "0" }).status, 200);
+  delete (globalThis as any).ether.log;
+});

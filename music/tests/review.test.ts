@@ -140,17 +140,17 @@ test("targets: a search-cache hit does not refresh targetsAt; Open refuses a tar
   clock = 1_000_000 + I.TARGET_MAX_AGE_MS - 1000;
   assert.equal(open(id, { fileIndex: "0" }).status, 200);
   clock = 1_000_000 + I.TARGET_MAX_AGE_MS + 1000;
-  // Open tries one refresh; an answer without the set leaves the 502 (the refresh itself is tested in local5.test.ts).
+  // Open tries one refresh; an answer without the set leaves the 410 (the refresh itself is tested in local5.test.ts).
   const route = fake.requests.length;
   fake.setRoute(() => answer([]));
   const old = open(id, { fileIndex: "0" });
-  assert.equal(old.status, 502);
-  assert.equal(old.body.error.code, "source_unavailable");
-  assert.equal(fake.requests.length, route + 1, "one refresh attempt");
+  assert.equal(old.status, 410);
+  assert.equal(old.body.error.code, "gone");
+  assert.equal(fake.requests.length, route + 4, "one refresh attempt (four pages)");
   // A real answer refreshes it.
   fake.setRoute(() => answer([row("a.par2", 'Alpha Beta - [01/02] - "01 - Song.mp3" yEnc (1/9)', "01 - Song"), row("a.par2", 'Alpha Beta - [02/02] - "02 - Song.mp3" yEnc (1/9)', "02 - Song")]));
   search("Alpha Beta");
-  assert.equal(fake.requests.length, route + 2);
+  assert.equal(fake.requests.length, route + 5);
   assert.equal(open(id, { fileIndex: "0" }).status, 200);
 });
 
@@ -171,11 +171,11 @@ test("targets: rows and answers without sid or sig are not stored as playable fi
   assert.deepEqual(search("Alpha Beta").body.streams, []);
 });
 
-test("open: a stored target without sid or sig answers 502 source_unavailable", () => {
+test("open: a stored target without sid or sig answers 410 gone", () => {
   fake.kv.set("r:emx", JSON.stringify({ name: "A - B", at: 1, targetsAt: Date.now(), files: [{ path: "A - B/T1.flac", size: 5, target: { ...tgt(1), sig: "" } }] }));
   const res = open("emx", { fileIndex: "0" });
-  assert.equal(res.status, 502);
-  assert.equal(res.body.error.code, "source_unavailable");
+  assert.equal(res.status, 410);
+  assert.equal(res.body.error.code, "gone");
 });
 
 test("open: a file that matches nothing answers 404 even when fileIndex is valid", () => {
