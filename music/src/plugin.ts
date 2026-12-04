@@ -16,12 +16,14 @@ type MusicSettings = {
   username: string;
   maxReleases: number;
   allowPassworded: boolean;
+  vetOpenLinks: boolean;
 };
 
 const DEFAULT_SETTINGS: MusicSettings = {
   username: "",
   maxReleases: 25,
   allowPassworded: false,
+  vetOpenLinks: true,
 };
 
 const EASYNEWS_BASE = "https://members.easynews.com";
@@ -431,10 +433,19 @@ function normalizeSettings(raw: Record<string, unknown>): MusicSettings {
     if (low === "true" || low === "1" || low === "yes") allowPassworded = true;
     else if (low === "false" || low === "0" || low === "no") allowPassworded = false;
   }
+  let vetOpenLinks = DEFAULT_SETTINGS.vetOpenLinks;
+  const vo = raw.vetOpenLinks;
+  if (typeof vo === "boolean") vetOpenLinks = vo;
+  else if (typeof vo === "string") {
+    const low = vo.trim().toLowerCase();
+    if (low === "true" || low === "1" || low === "yes") vetOpenLinks = true;
+    else if (low === "false" || low === "0" || low === "no") vetOpenLinks = false;
+  }
   return {
     username: typeof raw.username === "string" ? raw.username.trim() : DEFAULT_SETTINGS.username,
     maxReleases,
     allowPassworded,
+    vetOpenLinks,
   };
 }
 
@@ -1168,6 +1179,11 @@ function cleanReleaseQuery(name: string): string {
   return words.join(" ").trim() || name;
 }
 
+// Outcome of the latest refreshRelease call (no_group, ok, skipped_budget, ...), read by handleOpen.
+let lastRefreshOutcome = "";
+// When set (handleOpen), the time by which the whole open must be answered; refresh requests are clamped to it.
+let openDeadlineAt = 0;
+
 function logRefresh(fields: Record<string, unknown>, kind = "refresh"): void {
   try {
     if (typeof ether.log === "function") ether.log("info", `${kind} ${fields.outcome} q="${String(fields.query ?? "")}"${fields.status !== undefined ? " status=" + fields.status : ""} ms=${String(fields.ms ?? "")}`, fields);
@@ -1183,11 +1199,22 @@ function logRefresh(fields: Record<string, unknown>, kind = "refresh"): void {
 // and stored through the normal index path ("rebuild" in the log).
 // `filePath` is the file the caller needs: its title joins the release query in one of the four requests, because a
 // big set's files spread over many result pages and the wanted track may not be among the first 400 rows.
-function refreshRelease(id: string, rec: StoredRelease | null, password: string, hintName = "", filePath = ""): StoredRelease | null {
+// `byTrack` (rebuild retry): search artist + track title on pages 1-4 instead of the release query, and when no group has
+// the id, take the group that holds a file with the wanted file name.
+function refreshRelease(id: string, rec: StoredRelease | null, password: string, hintName = "", filePath = "", byTrack = false): StoredRelease | null {
   const t0 = Date.now();
-  const kind = rec ? "refresh" : "rebuild";
-  const query = rec?.q || cleanReleaseQuery(rec ? rec.name : hintName);
+  const kind = rec ? "refresh" : byTrack ? "rebuild-track" : "rebuild";
+  const fileBase = filePath.slice(filePath.lastIndexOf("/") + 1).replace(/\.[a-z0-9]{2,5}$/i, "");
+  let query = rec?.q || cleanReleaseQuery(rec ? rec.name : hintName);
+  if (byTrack) {
+    // The release name is usually "Artist - Album ..."; its first part is the artist.
+    const dash = hintName.indexOf(" - ");
+    const artist = cleanReleaseQuery(dash > 0 ? hintName.slice(0, dash) : hintName);
+    const title = fileBase ? cleanReleaseQuery(fileBase) : "";
+    query = `${artist} ${title}`.trim();
+  }
   let outcome = "error";
+  lastRefreshOutcome = "";
   let status: number | undefined;
   try {
     let dl = 3000;
@@ -1196,7 +1223,8 @@ function refreshRelease(id: string, rec: StoredRelease | null, password: string,
     } catch {
       // Keep the default.
     }
-    const timeoutMs = Math.min(OPEN_REFRESH_CAP_MS, dl - (Date.now() - callStartedAt) - OPEN_REFRESH_MARGIN_MS);
+    let timeoutMs = Math.min(OPEN_REFRESH_CAP_MS, dl - (Date.now() - callStartedAt) - OPEN_REFRESH_MARGIN_MS);
+    if (openDeadlineAt > 0) timeoutMs = Math.min(timeoutMs, openDeadlineAt - Date.now());
     if (!(timeoutMs >= OPEN_REFRESH_MIN_MS)) {
       outcome = "skipped_budget";
       return null;
@@ -1205,9 +1233,8 @@ function refreshRelease(id: string, rec: StoredRelease | null, password: string,
     const headers = easynewsHeaders(settings.username, password);
     const searchOpts = { advancedSearch: false, sortOrder: "relevance" };
     const reqs = [];
-    const base = filePath.slice(filePath.lastIndexOf("/") + 1).replace(/\.[a-z0-9]{2,5}$/i, "");
-    const title = base ? cleanReleaseQuery(base) : "";
-    const trackQuery = title && !/^\d+$/.test(title) ? `${query} ${title}` : "";
+    const title = fileBase ? cleanReleaseQuery(fileBase) : "";
+    const trackQuery = !byTrack && title && !/^\d+$/.test(title) ? `${query} ${title}` : "";
     if (trackQuery && trackQuery !== query) {
       reqs.push({ method: "GET", url: buildSearchUrl(trackQuery, searchOpts, SEARCH_PAGE_SIZE, "AUDIO", 1), headers, timeoutMs });
     }
@@ -1234,7 +1261,12 @@ function refreshRelease(id: string, rec: StoredRelease | null, password: string,
       outcome = status !== undefined && (status < 200 || status >= 300) ? "http_" + status : "error";
       return null;
     }
-    const group = groupIntoReleases(rows, query, settings.allowPassworded).find((g) => releaseId(g.key) === id);
+    const groups = groupIntoReleases(rows, query, settings.allowPassworded);
+    let group = groups.find((g) => releaseId(g.key) === id);
+    if (!group && byTrack && fileBase) {
+      const want = fileBase.toLowerCase();
+      group = groups.find((g) => g.files.some((f) => f.path.slice(f.path.lastIndexOf("/") + 1).replace(/\.[a-z0-9]{2,5}$/i, "").toLowerCase() === want));
+    }
     if (!group) {
       outcome = "no_group";
       return null;
@@ -1258,13 +1290,14 @@ function refreshRelease(id: string, rec: StoredRelease | null, password: string,
   } catch {
     return null;
   } finally {
+    lastRefreshOutcome = outcome;
     logRefresh({ id, query, outcome, ms: Date.now() - t0, ...(status !== undefined ? { status } : {}) }, kind);
   }
 }
 
 // No network call here unless the target is stale (see refreshRelease): Ether allows 3 s. `file` (exact path) wins over `fileIndex` when both
 // arrive and disagree; with neither, a one-file release opens its only file.
-function handleOpen(req: Request) {
+function openInner(req: Request, ctx: OpenCtx) {
   const id = safeDecode(req.path.slice("/ether/open/".length)).trim();
   let rec = id ? readRelease(id) : null;
   const fileParam = q(req, "file");
@@ -1272,12 +1305,19 @@ function handleOpen(req: Request) {
     // Forgotten record: rebuild it from the file path's release name, else tell Ether it is gone.
     const hint = fileParam.split("/")[0].trim();
     const password0 = readPassword();
-    if (!id || !hint || !readSettings().username || !password0) return gone();
+    if (!id || !hint || !readSettings().username || !password0) return openGone(ctx, "no_record");
     rec = refreshRelease(id, null, password0, hint, fileParam);
-    if (!rec || !rec.files.some((f) => f.path === fileParam)) {
-      if (rec) logRefresh({ id, outcome: "no_file" }, "rebuild");
-      return gone();
+    ctx.rebuilt = "release";
+    let why = rec ? "no_file" : lastRefreshOutcome || "error";
+    if (rec && !rec.files.some((f) => f.path === fileParam)) logRefresh({ id, outcome: "no_file" }, "rebuild");
+    // The release query can miss a healthy release (no group with this id, or the file not among its rows): retry
+    // once with artist + track title, then match the file by name.
+    if ((!rec || !rec.files.some((f) => f.path === fileParam)) && (why === "no_group" || why === "no_file")) {
+      rec = refreshRelease(id, null, password0, hint, fileParam, true);
+      ctx.rebuilt = "release+track";
+      why = rec ? "no_file" : lastRefreshOutcome || "error";
     }
+    if (!rec || !rec.files.some((f) => f.path === fileParam)) return openGone(ctx, "rebuild_" + why);
   } else {
     touchRelease(id);
   }
@@ -1293,7 +1333,8 @@ function handleOpen(req: Request) {
       const pw = readPassword();
       const fresh = readSettings().username && pw ? refreshRelease(id, rec, pw, "", fileParam) : null;
       pick = fresh ? fresh.files.findIndex((f) => f.path === fileParam) : -1;
-      if (pick < 0) return gone();
+      ctx.refreshed = true;
+      if (pick < 0) return openGone(ctx, "refresh_no_file");
       rec = fresh as StoredRelease;
     }
   }
@@ -1319,6 +1360,7 @@ function handleOpen(req: Request) {
   if (!usable(file, rec)) {
     // One refresh from Easynews before giving up; any failure keeps the 410 below.
     const fresh = refreshRelease(id, rec, password, "", file.path);
+    ctx.refreshed = true;
     const again = fresh ? fresh.files.find((f) => f.path === file.path) : undefined;
     if (fresh && !again) logRefresh({ id, outcome: "no_file", query: fresh.q || rec.q });
     if (fresh && again && usable(again, fresh)) {
@@ -1328,10 +1370,33 @@ function handleOpen(req: Request) {
   }
   if (!usable(file, rec)) {
     // 410: this release can no longer be served (a 404/410 from open means "gone"; 502 stays transient).
+    ctx.reason = "stale_target";
     return {
       status: 410,
       body: { error: { code: "gone", message: "The stored download link is too old or incomplete; search again." } },
     };
+  }
+
+  ctx.file = file.path;
+  if (settings.vetOpenLinks) {
+    let vetted = vetCached(id, file);
+    if (vetted) ctx.vet.push("cached");
+    if (!vetted) {
+      vetted = vetOnce(ctx, file, settings.username, password);
+      if (!vetted && !ctx.refreshed) {
+        // A dead link: one refresh for new sid/sig, then vet again, all inside the open budget.
+        const fresh = refreshRelease(id, rec, password, "", file.path);
+        ctx.refreshed = true;
+        const again = fresh ? fresh.files.find((f) => f.path === file.path) : undefined;
+        if (fresh && again && again.target.sig) {
+          rec = fresh;
+          file = again;
+          vetted = vetOnce(ctx, file, settings.username, password, true);
+        }
+      }
+      if (!vetted) return openGone(ctx, "link_dead");
+      vetMark(id, file);
+    }
   }
 
   return {
@@ -1341,6 +1406,117 @@ function handleOpen(req: Request) {
       headers: { Authorization: authHeader(settings.username, password) },
     },
   };
+}
+
+type OpenCtx = { file: string; vet: string[]; refreshed: boolean; rebuilt: string; reason: string };
+
+function openGone(ctx: OpenCtx, reason: string) {
+  ctx.reason = reason;
+  return gone();
+}
+
+// ── Open vetting: one small Range GET of the link before answering open ──
+// A dead Easynews link otherwise costs Ether its whole 10 s duration probe; a 410 here lets it try the next copy at once.
+const OPEN_VET_TIMEOUT_MS = 2500;
+const OPEN_TOTAL_BUDGET_MS = 5000; // whole open, well under the 12 s call deadline
+const OPEN_VET_MIN_MS = 600; // not enough budget left: answer unvetted, as before
+const VET_OK_TTL_MS = 60 * 1000;
+const VET_KEY = "vt:ok";
+const VET_MAX_ENTRIES = 40;
+
+function vetKey(id: string, f: ReleaseFile): string {
+  return id + ":" + fnv1aHex(f.path + "|" + f.target.sig);
+}
+
+function readVetMap(): Record<string, number> {
+  try {
+    const raw = ether.kv.get(VET_KEY);
+    const m = raw ? JSON.parse(raw) : {};
+    return m && typeof m === "object" ? m : {};
+  } catch {
+    return {};
+  }
+}
+
+// True when this link (same file, same sid/sig) passed a vet within the last VET_OK_TTL_MS.
+function vetCached(id: string, f: ReleaseFile): boolean {
+  const at = readVetMap()[vetKey(id, f)];
+  return typeof at === "number" && Date.now() - at >= 0 && Date.now() - at <= VET_OK_TTL_MS;
+}
+
+function vetMark(id: string, f: ReleaseFile): void {
+  try {
+    const now = Date.now();
+    const m = readVetMap();
+    const keys = Object.keys(m).filter((k) => now - m[k] <= VET_OK_TTL_MS && now - m[k] >= 0);
+    const out: Record<string, number> = {};
+    for (const k of keys.slice(-(VET_MAX_ENTRIES - 1))) out[k] = m[k];
+    out[vetKey(id, f)] = now;
+    ether.kv.put(VET_KEY, JSON.stringify(out));
+  } catch {
+    // The cache only saves a probe.
+  }
+}
+
+// One Range GET (bytes 0-1023). Good = 206, or 200 that is not an HTML page, with at least 1 byte. Records the
+// result in ctx.vet as "status/bytes/ms". When under OPEN_VET_MIN_MS of the open budget is left, no probe is made
+// and the link counts as good (answered unvetted, like before vetting existed), unless an earlier probe of this open failed.
+function vetOnce(ctx: OpenCtx, f: ReleaseFile, username: string, password: string, afterFail = false): boolean {
+  const left = openDeadlineAt - Date.now();
+  if (left < OPEN_VET_MIN_MS) {
+    ctx.vet.push("skipped_budget");
+    // After a failed probe an unvetted link is a gamble Ether would pay 10 s for: refuse it instead.
+    return !afterFail;
+  }
+  const t0 = Date.now();
+  let status: number | string = "err";
+  let bytes = 0;
+  let ok = false;
+  try {
+    const r = ether.http.fetch({
+      method: "GET",
+      url: buildDownloadUrl(f.target),
+      headers: { ...easynewsHeaders(username, password), Range: "bytes=0-1023" },
+      timeoutMs: Math.min(OPEN_VET_TIMEOUT_MS, left),
+    }) as { status?: number; headers?: Record<string, string>; body?: unknown } | undefined;
+    if (r && typeof r.status === "number") {
+      status = r.status;
+      const body = r.body as { length?: number; byteLength?: number } | string | undefined;
+      bytes = typeof body === "string" ? body.length : Number(body?.byteLength ?? body?.length ?? 0) || 0;
+      if (bytes === 0) bytes = Number(probeHeader(r.headers, "content-length")) || 0;
+      const ctype = probeHeader(r.headers, "content-type").toLowerCase();
+      ok = (r.status === 206 || r.status === 200) && bytes >= 1 && !ctype.includes("text/html");
+    }
+  } catch {
+    status = "err";
+  }
+  ctx.vet.push(`${status}/${bytes}B/${Date.now() - t0}ms`);
+  return ok;
+}
+
+// No network call for a fresh target unless vetOpenLinks is on (default): then one small Range GET, see vetOnce.
+function handleOpen(req: Request) {
+  const t0 = Date.now();
+  openDeadlineAt = t0 + OPEN_TOTAL_BUDGET_MS;
+  const ctx: OpenCtx = { file: "", vet: [], refreshed: false, rebuilt: "no", reason: "" };
+  let res: { status: number };
+  try {
+    res = openInner(req, ctx);
+  } finally {
+    openDeadlineAt = 0;
+  }
+  const id = safeDecode(req.path.slice("/ether/open/".length)).trim();
+  const outcome = res.status === 200 ? "ok" : res.status === 410 ? "gone:" + (ctx.reason || "unknown") : "status" + res.status;
+  const file = ctx.file || q(req, "file");
+  const line =
+    `open ${id} file="${file.slice(file.lastIndexOf("/") + 1)}" vet=${ctx.vet.length ? ctx.vet.join(">") : "none"}` +
+    ` refreshed=${ctx.refreshed ? "yes" : "no"} rebuilt=${ctx.rebuilt} outcome=${outcome} total=${Date.now() - t0}ms`;
+  try {
+    if (typeof ether.log === "function") ether.log("info", line, { id, vet: ctx.vet, refreshed: ctx.refreshed, rebuilt: ctx.rebuilt, outcome, ms: Date.now() - t0 });
+  } catch {
+    // Logging never affects the answer.
+  }
+  return res;
 }
 
 // ── Link-lifetime probe (test build): how long does a stored sid/sig download link keep working? ──
@@ -1532,4 +1708,7 @@ export const _internals = {
   base64EncodeUtf8,
   callBudgetLeftMs,
   callBudgetTimeoutMs,
+  OPEN_VET_TIMEOUT_MS,
+  OPEN_TOTAL_BUDGET_MS,
+  VET_OK_TTL_MS,
 };

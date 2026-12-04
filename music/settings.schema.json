@@ -27,6 +27,13 @@
       "key": "allowPassworded",
       "kind": "bool",
       "label": "$t:allow_passworded_label"
+    },
+    {
+      "default": true,
+      "hint": "$t:vet_open_links_hint",
+      "key": "vetOpenLinks",
+      "kind": "bool",
+      "label": "$t:vet_open_links_label"
     }
   ]
 }

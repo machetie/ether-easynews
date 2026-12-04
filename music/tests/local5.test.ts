@@ -252,7 +252,9 @@ test("open refresh: writes a log line when ether.log exists, and a throwing log 
   (globalThis as any).ether.log = (level: string, msg: string, f: any) => void lines.push({ level, msg, f });
   fake.setRoute(() => album("new", "sid-new"));
   assert.equal(open(id, { fileIndex: "0" }).status, 200);
-  assert.equal(lines.length, 1);
+  // The refresh line, then the one-line open summary.
+  assert.equal(lines.length, 2);
+  assert.match(lines[1].msg, /^open /);
   assert.equal(lines[0].level, "info");
   assert.match(lines[0].msg, /^refresh ok/);
   assert.equal(lines[0].f.outcome, "ok");

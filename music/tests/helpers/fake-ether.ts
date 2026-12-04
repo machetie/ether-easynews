@@ -20,7 +20,7 @@ export type FakeEtherOptions = {
   // "flat": fetchMany entries are {status, headers, body}.
   // "nested": entries are {response: {status, headers, body}} (older hosts).
   fetchManyShape?: "flat" | "nested";
-  // Overrides on top of the schema defaults plus username "tester".
+  // Overrides on top of the schema defaults plus username "tester" and vetOpenLinks false (vet tests switch it on).
   settings?: Record<string, unknown>;
   password?: string;
   limits?: Record<string, unknown>;
@@ -59,7 +59,7 @@ export function installFakeEther(opts: FakeEtherOptions = {}): FakeEther {
   const shape = opts.fetchManyShape ?? "flat";
   const kv = new Map<string, string>();
   const requests: FakeRequest[] = [];
-  const settings: Record<string, unknown> = { ...schemaDefaults(), username: "tester", ...(opts.settings || {}) };
+  const settings: Record<string, unknown> = { ...schemaDefaults(), username: "tester", vetOpenLinks: false, ...(opts.settings || {}) };
 
   const answer = (req: FakeRequest): FakeResponse => {
     requests.push(req);

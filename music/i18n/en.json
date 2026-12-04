@@ -7,5 +7,7 @@
   "password_label": "Easynews password",
   "summary": "Search Easynews for music albums and tracks.",
   "username_hint": "Your Easynews account username.",
-  "username_label": "Easynews username"
+  "username_label": "Easynews username",
+  "vet_open_links_hint": "Before playing, fetch the first kilobyte of the file; a dead link is refused at once so another copy is tried.",
+  "vet_open_links_label": "Check links before playing"
 }
