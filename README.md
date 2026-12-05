@@ -35,6 +35,10 @@ GitHub Actions runs the tests, then checks and packs the plugin, on every pull r
 
 See the [Ether plugin author guide](https://github.com/braedonsaunders/ether/blob/main/sdk/AGENTS.md) and [community catalogue submission instructions](https://github.com/braedonsaunders/ether-plugins#submit-a-plugin).
 
+## Easynews Music
+
+The `music/` folder holds a second plugin, `community.easynews-music`, that answers the Ether Music plugin's searches from Easynews. It is built and installed separately and is not part of this plugin's release. See [music/README.md](music/README.md) and [music/CHANGELOG.md](music/CHANGELOG.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
