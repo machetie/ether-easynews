@@ -42,7 +42,7 @@ Local test builds set the version in the staged copy only (for example `0.1.0-lo
 | `allowPassworded` | `false` | Keep audio files that Easynews flags as passworded. They are often playable, sometimes not. |
 | `vetOpenLinks` | `true` | Before answering an open, fetch the first 1 KB of the file. A dead link is answered 410 "gone" so Ether tries another copy. |
 
-Without a username and password, search answers HTTP 401 with code `auth`, open answers 410 `no_record`, and the health route reports "attention". Only the link probe reports `no_login`.
+Without a username and password, search answers HTTP 401 with code `auth` (an empty query or a non-music category still gets an empty 200), open answers 401 `auth` for a release it still has stored and 410 `no_record` for one it has forgotten, and the health route reports "attention". Only the link probe reports `no_login`.
 
 ### `vetOpenLinks` and its known risk
 
